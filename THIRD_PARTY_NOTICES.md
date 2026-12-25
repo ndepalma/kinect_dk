@@ -12,11 +12,11 @@ require. Cargo dependencies are not vendored; each is used under its own license
 Ported (rewritten in Rust):
 
 - USB command protocol, device IDs, firmware, IMU and sync structures
-  (`k4a-proto`, `k4a-usb`);
-- factory calibration parsing (`k4a-calib`), including the test fixture
-  `crates/k4a-calib/tests/fixtures/TestCalibration.json`, copied unmodified;
-- mode-specific intrinsics, projection, unprojection and point clouds (`k4a-transform`);
-- the depth-engine plugin ABI layout (`k4a-depth-msft`).
+  (`k4a::proto`, `k4a::usb`);
+- factory calibration parsing (`k4a::calib`), including the test fixture
+  `tests/fixtures/TestCalibration.json`, copied unmodified;
+- mode-specific intrinsics, projection, unprojection and point clouds (`k4a::transform`);
+- the depth-engine plugin ABI layout (`dev/k4a-depth-msft`, not published).
 
 ```
 Copyright (c) Microsoft Corporation. All rights reserved.
@@ -43,17 +43,18 @@ SOFTWARE.
 ```
 
 Microsoft's depth engine (`libdepthengine.so.2.0` / `depthengine_2_0.dll`) is proprietary
-and is **not** included. The optional `k4a-depth-msft` crate only loads a copy that the
-user has obtained and accepted the license for.
+and is **not** included. The comparison-only `dev/k4a-depth-msft` crate (not published)
+only loads a copy that the user has obtained and accepted the license for.
 
 ## azure-kinect-macos (CKinectDepth)
 
 <https://github.com/DarianPiro/azure-kinect-macos>, commit
 `3b5eaf00fc5ed11f6f6dedb5454d777d4ca235e9`
 
-- `k4a-depth` is a Rust port of its clean-room depth decoder (`Sources/CKinectDepth`).
-- `third_party/azure-kinect-macos/` vendors that C code unmodified; `k4a-depth-ref`
-  compiles it for differential tests only. It is not linked into any library crate.
+- `k4a::depth` is a Rust port of its clean-room depth decoder (`Sources/CKinectDepth`).
+- `third_party/azure-kinect-macos/` vendors that C code unmodified; `dev/k4a-depth-ref`
+  compiles it for differential tests only. It is not linked into the `k4a` crate and is
+  not part of the published package.
 
 ```
 MIT License

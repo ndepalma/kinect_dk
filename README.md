@@ -6,7 +6,7 @@ needs no libk4a, no libusb, no ROS and no Microsoft depth engine, so it also run
 macOS, including Apple Silicon, where Microsoft never shipped one.
 
 The Azure Kinect computes depth on the host: the camera sends raw time-of-flight phase
-captures, and the SDK turns them into depth and IR images. `k4a-depth` does that on the
+captures, and the SDK turns them into depth and IR images. `k4a::depth` does that on the
 CPU, fast enough on a recent Mac for every mode at the camera's full frame rate
 (see [Benchmarks](#benchmarks)).
 
@@ -14,14 +14,14 @@ CPU, fast enough on a recent Mac for every mode at the camera's full frame rate
 
 ## Features
 
-| Area | Crate | Status |
+| Area | Module | Status |
 |---|---|---|
-| Device discovery, serial, firmware versions | `k4a-usb`, `k4a` | ✅ tested on hardware (macOS) |
-| Factory calibration (intrinsics, extrinsics, IMU) | `k4a-calib` | ✅ |
+| Device discovery, serial, firmware versions | `k4a::usb`, `k4a` | ✅ tested on hardware (macOS) |
+| Factory calibration (intrinsics, extrinsics, IMU) | `k4a::calib` | ✅ |
 | IMU streaming (accelerometer, gyroscope) | `k4a` | ✅ |
-| Raw depth capture, all 5 modes, 5/15/30 fps | `k4a-usb`, `k4a` | ✅ tested on hardware, no dropped frames |
-| Depth engine: raw → depth (mm) + IR | `k4a-depth` | ✅ IR identical to Microsoft's engine; depth within Microsoft's own frame-to-frame noise ([accuracy](#accuracy-vs-microsofts-depth-engine)) |
-| Camera model, unprojection, point clouds | `k4a-transform` | ✅ port of libk4a's transformation code |
+| Raw depth capture, all 5 modes, 5/15/30 fps | `k4a::usb`, `k4a` | ✅ tested on hardware, no dropped frames |
+| Depth engine: raw → depth (mm) + IR | `k4a::depth` | ✅ IR identical to Microsoft's engine; depth within Microsoft's own frame-to-frame noise ([accuracy](#accuracy-vs-microsofts-depth-engine)) |
+| Camera model, unprojection, point clouds | `k4a::transform` | ✅ port of libk4a's transformation code |
 | Color camera, depth↔color registration, capture sync | | not yet |
 | GPU depth backend, MKV recording | | not yet |
 
@@ -52,12 +52,20 @@ cargo build --release
 cargo test --workspace
 ```
 
-The crates are not on crates.io yet. To use the library from another project, depend on
-it by path or git:
+To use it from another project:
 
 ```toml
 [dependencies]
-k4a = { git = "https://github.com/ndepalma/kinect_dk" }
+k4a = "0.1"
+```
+
+The `usb` feature (on by default) provides device access. To use only the depth engine,
+calibration parsing and transforms, for example to decode frames recorded on another
+machine, turn it off and skip the USB stack:
+
+```toml
+[dependencies]
+k4a = { version = "0.1", default-features = false }
 ```
 
 ## Quick start
@@ -93,7 +101,7 @@ cargo run --release --example imu -- 5                            # IMU samples 
 cargo run --release --example depth -- nfov 30 60 out/            # 60 decoded depth + IR frames → PGM
 cargo run --release --example pointcloud -- --live nfov           # one frame → pointcloud.ply
 cargo run --release --example raw_dump -- nfov 30 30 dumps/nfov   # raw frames + calibration
-cargo run --release -p k4a-usb --example descriptors              # USB speed and interfaces
+cargo run --release --example descriptors                         # USB speed and interfaces
 ```
 
 Without a device, from a `raw_dump` folder:
@@ -134,18 +142,25 @@ echo 1000 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb
 export K4A_MAX_LIBUSB_POOL=60000000   # bytes of transfers kept in flight (default 10 MB on Linux)
 ```
 
-## Crates
+## Layout
+
+Everything ships as one crate, `k4a`. The top level holds the high-level API (`Device`,
+depth and IMU streams); the layers underneath are public modules:
+
+| Module | Purpose |
+|---|---|
+| `k4a::proto` | Wire protocol types and parsing, no I/O |
+| `k4a::calib` | Factory calibration JSON |
+| `k4a::usb` | USB transport over `nusb`: commands, bulk streaming, the two microcontrollers (feature `usb`) |
+| `k4a::depth` | Depth engine: unpacking, calibration, filtering, phase unwrapping, lens model |
+| `k4a::transform` | Mode-specific intrinsics, project/unproject, point clouds |
+
+Two helper crates under `dev/` are part of the workspace but never published:
 
 | Crate | Purpose |
 |---|---|
-| `k4a` | High-level API: `Device`, depth and IMU streams, examples |
-| `k4a-proto` | Wire protocol types and parsing, no I/O |
-| `k4a-calib` | Factory calibration JSON |
-| `k4a-usb` | USB transport over `nusb`: commands, bulk streaming, the two microcontrollers |
-| `k4a-depth` | Depth engine: unpacking, calibration, filtering, phase unwrapping, lens model |
-| `k4a-transform` | Mode-specific intrinsics, project/unproject, point clouds |
-| `k4a-depth-ref` | Test-only: builds the vendored C reference for differential tests |
-| `k4a-depth-msft` | Optional: loads Microsoft's proprietary depth engine for comparison |
+| `dev/k4a-depth-ref` | Test-only: builds the vendored C reference for differential tests |
+| `dev/k4a-depth-msft` | Comparison-only: loads Microsoft's proprietary depth engine |
 
 ## Verification
 
@@ -156,7 +171,7 @@ same inputs and require **bit-identical** output, from the unpacking of every 11
 8-bit sample, through each stage, to the whole engine in all five modes.
 
 Comparing against Microsoft's engine on real captures then showed four places where the
-C decoder differs from Microsoft. `k4a-depth` follows Microsoft in all four by default:
+C decoder differs from Microsoft. `k4a::depth` follows Microsoft in all four by default:
 
 | Difference | What Microsoft does |
 |---|---|
@@ -200,7 +215,7 @@ Measured on two machines:
 
 ### Depth decoding (CPU, all cores)
 
-Time for `k4a-depth` to turn one raw frame into depth and IR, release build. These are
+Time for `k4a::depth` to turn one raw frame into depth and IR, release build. These are
 synthetic frames; real captures decode about as fast or faster.
 
 | Mode | Resolution | Camera max | Mac mini (M4) | Mac Studio (M5 Max) |
@@ -226,7 +241,7 @@ apart (33.33 ms, or 66.67 ms for WFOV unbinned), with no gaps or duplicates.
 
 ### Accuracy vs. Microsoft's depth engine
 
-`k4a-depth` and Microsoft's `libdepthengine` 2.1.3 decoded the same 30 raw frames per
+`k4a::depth` and Microsoft's `libdepthengine` 2.1.3 decoded the same 30 raw frames per
 mode, captured on the Mac Studio. Microsoft's engine ran on x86_64 Ubuntu 24.04 under
 Mesa's CPU OpenGL renderer (llvmpipe). A GPU driver may differ from it in floating-point
 rounding; that has not been measured.
@@ -243,20 +258,20 @@ Depth differences are measured over pixels both engines consider valid.
 
 The last column is the yardstick. Even on a static scene, Microsoft's own output changes
 from frame to frame: noisy pixels switch between valid and invalid, and depth moves by a
-few millimetres. In every mode `k4a-depth` differs from Microsoft by about as much as
+few millimetres. In every mode `k4a::depth` differs from Microsoft by about as much as
 Microsoft differs from itself, or less.
 
 The median signed difference is 0 mm in every mode, so there is no bias, only per-pixel
 noise. The scene was not perfectly still in later frames, which inflates the yardstick.
 On the steadiest stretch (frames 1–9), Microsoft agrees with itself on 96.6 % of NFOV 2×2
-pixels, 0.8 points more than `k4a-depth` agrees with it. In the other modes, and for depth
-in every mode, `k4a-depth` stays at or within Microsoft's own frame-to-frame variation on
+pixels, 0.8 points more than `k4a::depth` agrees with it. In the other modes, and for depth
+in every mode, `k4a::depth` stays at or within Microsoft's own frame-to-frame variation on
 those frames too.
 
 ### Reproducing
 
 ```sh
-cargo test -p k4a-depth --release --test bench -- --ignored --nocapture --test-threads=1 per_frame_cost
+cargo test --release --test bench -- --ignored --nocapture --test-threads=1 per_frame_cost
 cargo run --release --example decode -- dumps/nfov nfov
 ```
 

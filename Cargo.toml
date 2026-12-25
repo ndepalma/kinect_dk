@@ -1,6 +1,71 @@
+[package]
+name = "k4a"
+description = "Pure-Rust Azure Kinect DK SDK: USB device access, IMU, factory calibration, and a depth engine that needs no Microsoft libdepthengine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["kinect", "azure-kinect", "depth-camera", "time-of-flight", "point-cloud"]
+categories = ["hardware-support", "computer-vision"]
+# Ship only the library, examples, and the tests that run without the dev/ crates.
+# The diff_* tests and bench need dev/k4a-depth-ref (vendored C), which is not published.
+include = [
+    "/src",
+    "/examples",
+    "/tests/calib_fixture.rs",
+    "/tests/fixtures",
+    "/README.md",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+]
+
+[features]
+default = ["usb"]
+## Talk to the device over USB (via `nusb`). Without it you still get the depth
+## engine, calibration parsing, and transforms, e.g. to decode recorded raw frames.
+usb = ["dep:nusb", "dep:log"]
+
+[dependencies]
+nusb = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true
+k4a-depth-ref = { path = "dev/k4a-depth-ref" }
+
+[[example]]
+name = "info"
+required-features = ["usb"]
+
+[[example]]
+name = "imu"
+required-features = ["usb"]
+
+[[example]]
+name = "depth"
+required-features = ["usb"]
+
+[[example]]
+name = "raw_dump"
+required-features = ["usb"]
+
+[[example]]
+name = "pointcloud"
+required-features = ["usb"]
+
+[[example]]
+name = "descriptors"
+required-features = ["usb"]
+
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [".", "dev/k4a-depth-ref", "dev/k4a-depth-msft"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,12 +75,7 @@ license = "MIT"
 repository = "https://github.com/ndepalma/kinect_dk"
 
 [workspace.dependencies]
-k4a-proto = { path = "crates/k4a-proto" }
-k4a-calib = { path = "crates/k4a-calib" }
-k4a-usb = { path = "crates/k4a-usb" }
-k4a-depth = { path = "crates/k4a-depth" }
-k4a-transform = { path = "crates/k4a-transform" }
-k4a = { path = "crates/k4a" }
+k4a = { path = ".", version = "0.1.0", default-features = false }
 
 nusb = "0.2.9"
 thiserror = "2"
@@ -24,3 +84,7 @@ serde_json = "1"
 log = "0.4"
 rayon = "1.11"
 env_logger = "0.11"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
