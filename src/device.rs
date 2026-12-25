@@ -132,7 +132,22 @@ impl Device {
     pub fn start_depth_raw(&self, config: DepthConfig) -> Result<RawDepthStream<'_>> {
         config.validate()?;
         if let Some(c) = &self.color {
-            c.set_sync_config(&config.sync)?;
+            // If the previous session was killed while streaming (e.g. Ctrl-C), the
+            // color MCU rejects the first SET_SYS_CFG with status 1; a retry ~50 ms
+            // later succeeds (measured: always on the 2nd attempt). Clean exits
+            // never hit this, so the retry costs nothing in the normal case.
+            let mut attempt = 1;
+            loop {
+                match c.set_sync_config(&config.sync) {
+                    Ok(()) => break,
+                    Err(e) if attempt < 3 => {
+                        log::debug!("sync config attempt {attempt} failed ({e}); retrying");
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         let sensor_mode = config.mode.sensor_mode();
         self.depth.set_mode(sensor_mode)?;
