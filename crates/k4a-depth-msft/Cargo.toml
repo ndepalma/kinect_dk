@@ -1,0 +1,16 @@
+[package]
+name = "k4a-depth-msft"
+description = "Optional FFI backend to Microsoft's closed libdepthengine (Linux/Windows), used as a reference oracle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+k4a-proto.workspace = true
+k4a-calib.workspace = true
+thiserror.workspace = true
+libloading = "0.8"
+
+[dev-dependencies]
+k4a-depth.workspace = true

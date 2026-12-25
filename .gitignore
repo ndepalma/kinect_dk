@@ -1,0 +1,19 @@
+# Build output
+/target
+
+# Captures and decoded output (large, device-specific)
+/dumps
+/out
+/results
+*.raw
+*.pgm
+*.ply
+*.tgz
+
+# Microsoft depth engine extracted by the comparison script (proprietary; never commit)
+/.msft
+libdepthengine.so*
+depthengine_2_0.dll
+
+# OS / editor
+.DS_Store

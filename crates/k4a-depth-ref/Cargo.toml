@@ -1,0 +1,11 @@
+[package]
+name = "k4a-depth-ref"
+description = "Test-only FFI to the vendored C reference depth decoder (third_party/azure-kinect-macos)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[build-dependencies]
+cc = "1.2"

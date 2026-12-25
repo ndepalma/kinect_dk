@@ -1,0 +1,164 @@
+use crate::streams::{DepthStream, ImuStream, RawDepthStream};
+use crate::{Error, Result};
+use k4a_calib::Calibration;
+use k4a_proto::color::SyncConfig;
+use k4a_proto::{DepthMode, FirmwareVersions, Fps};
+use k4a_usb::nusb::{self, MaybeFuture};
+use k4a_usb::{ColorMcu, DepthMcu, KinectUsbInfo, UsbError};
+
+/// Depth streaming configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct DepthConfig {
+    pub mode: DepthMode,
+    pub fps: Fps,
+    /// Sent to the color MCU before starting (libk4a does this in `k4a_device_start_cameras`).
+    pub sync: SyncConfig,
+    /// How many undelivered frames to buffer before dropping new ones.
+    pub queue_depth: usize,
+}
+
+impl DepthConfig {
+    pub fn new(mode: DepthMode, fps: Fps) -> Self {
+        Self { mode, fps, sync: SyncConfig::default(), queue_depth: 4 }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.fps > self.mode.max_fps() {
+            return Err(Error::InvalidConfig(format!(
+                "{:?} supports at most {} fps",
+                self.mode,
+                self.mode.max_fps().as_u32()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// An open Azure Kinect.
+pub struct Device {
+    pub(crate) depth: DepthMcu,
+    pub(crate) color: Option<ColorMcu>,
+    info: KinectUsbInfo,
+    serial: String,
+    firmware: FirmwareVersions,
+    calibration_json: Vec<u8>,
+    // Keep the device handles alive for as long as the claimed interfaces.
+    _depth_dev: nusb::Device,
+    _color_dev: Option<nusb::Device>,
+}
+
+impl Device {
+    /// Kinects currently attached.
+    pub fn list() -> Result<Vec<KinectUsbInfo>> {
+        Ok(k4a_usb::enumerate()?)
+    }
+
+    /// Open the `index`th Kinect (same ordering as [`Device::list`]).
+    ///
+    /// Mirrors `k4a_device_open`: claim the depth MCU, wait for it to answer, read
+    /// identity + factory calibration, claim the color/IMU MCU, and issue a quiet
+    /// depth stop in case a previous session crashed while streaming.
+    pub fn open(index: usize) -> Result<Self> {
+        let info = Self::list()?.into_iter().nth(index).ok_or(UsbError::NotFound(index))?;
+        Self::open_info(info)
+    }
+
+    pub fn open_info(info: KinectUsbInfo) -> Result<Self> {
+        let depth_dev = info.depth.open().wait().map_err(UsbError::from)?;
+        let depth = DepthMcu::open(&depth_dev)?;
+        let firmware = depth.wait_ready()?;
+        let serial = depth.serial_number()?;
+        let calibration_json = depth.calibration_json()?;
+
+        let (color_dev, color) = match &info.color {
+            Some(ci) => match ci.open().wait().map_err(UsbError::from).and_then(|d| Ok((ColorMcu::open(&d)?, d))) {
+                Ok((mcu, d)) => (Some(d), Some(mcu)),
+                Err(e) => {
+                    log::warn!("could not open color/IMU MCU ({e}); IMU and sync config unavailable");
+                    (None, None)
+                }
+            },
+            None => {
+                log::warn!("no color/IMU device paired with depth device");
+                (None, None)
+            }
+        };
+
+        depth.stop_streaming(None, true)?;
+        Ok(Self {
+            depth,
+            color,
+            info,
+            serial,
+            firmware,
+            calibration_json,
+            _depth_dev: depth_dev,
+            _color_dev: color_dev,
+        })
+    }
+
+    pub fn usb_info(&self) -> &KinectUsbInfo {
+        &self.info
+    }
+
+    pub fn serial_number(&self) -> &str {
+        &self.serial
+    }
+
+    pub fn firmware(&self) -> &FirmwareVersions {
+        &self.firmware
+    }
+
+    /// Factory calibration JSON exactly as stored on the device.
+    pub fn calibration_json(&self) -> &[u8] {
+        let end = self.calibration_json.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        &self.calibration_json[..end]
+    }
+
+    pub fn calibration(&self) -> Result<Calibration> {
+        Ok(Calibration::from_json(&self.calibration_json)?)
+    }
+
+    pub fn depth_mcu(&self) -> &DepthMcu {
+        &self.depth
+    }
+
+    pub fn color_mcu(&self) -> Option<&ColorMcu> {
+        self.color.as_ref()
+    }
+
+    /// Start streaming raw depth captures. Follows `depth_start`: set mode → read
+    /// the depth-engine calibration blob → set fps → start.
+    pub fn start_depth_raw(&self, config: DepthConfig) -> Result<RawDepthStream<'_>> {
+        config.validate()?;
+        if let Some(c) = &self.color {
+            c.set_sync_config(&config.sync)?;
+        }
+        let sensor_mode = config.mode.sensor_mode();
+        self.depth.set_mode(sensor_mode)?;
+        let blob = self.depth.calibration_blob()?;
+        self.depth.set_fps(config.fps)?;
+        let (stream, rx) = self.depth.start_streaming(sensor_mode, config.queue_depth)?;
+        Ok(RawDepthStream::new(self, config.mode, blob, stream, rx))
+    }
+
+    /// Start streaming decoded depth + IR, using the pure-Rust depth engine.
+    pub fn start_depth(&self, config: DepthConfig) -> Result<DepthStream<'_>> {
+        self.start_depth_with(config, k4a_depth::DepthOptions::default())
+    }
+
+    pub fn start_depth_with(&self, config: DepthConfig, options: k4a_depth::DepthOptions) -> Result<DepthStream<'_>> {
+        DepthStream::new(self.start_depth_raw(config)?, options)
+    }
+
+    /// Start the IMU (~1.6 kHz accel+gyro pairs).
+    ///
+    /// libk4a refuses this unless a camera is running, because starting the color
+    /// camera resets the IMU clock. Here it is allowed; timestamps may jump back
+    /// toward zero if the color camera is started later.
+    pub fn start_imu(&self) -> Result<ImuStream<'_>> {
+        let color = self.color.as_ref().ok_or(Error::NoColorDevice)?;
+        let (stream, rx) = color.start_imu(64)?;
+        Ok(ImuStream::new(color, stream, rx))
+    }
+}

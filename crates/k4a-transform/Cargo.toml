@@ -1,0 +1,13 @@
+[package]
+name = "k4a-transform"
+description = "Azure Kinect camera models: mode-specific intrinsics, project/unproject, point clouds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+k4a-calib.workspace = true
+k4a-proto.workspace = true
+thiserror.workspace = true
+rayon.workspace = true

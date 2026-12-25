@@ -1,0 +1,15 @@
+[package]
+name = "k4a-depth"
+description = "Pure-Rust Azure Kinect depth engine: raw ToF captures to depth + IR"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+k4a-proto.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+k4a-depth-ref = { path = "../k4a-depth-ref" }
