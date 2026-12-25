@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+repository = "https://github.com/ndepalma/kinect_dk"
 
 [workspace.dependencies]
 k4a-proto = { path = "crates/k4a-proto" }

@@ -1,4 +1,4 @@
-# kinect_dk_rust
+# kinect_dk
 
 A pure-Rust SDK for the **Azure Kinect DK** depth camera. It talks to the device over USB
 with [`nusb`](https://crates.io/crates/nusb) and decodes depth with its own engine. It
@@ -46,8 +46,8 @@ CPU, fast enough on a recent Mac for every mode at the camera's full frame rate
 ## Building
 
 ```sh
-git clone <repository-url> kinect_dk_rust
-cd kinect_dk_rust
+git clone https://github.com/ndepalma/kinect_dk kinect_dk
+cd kinect_dk
 cargo build --release
 cargo test --workspace
 ```
@@ -57,7 +57,7 @@ it by path or git:
 
 ```toml
 [dependencies]
-k4a = { git = "<repository-url>" }
+k4a = { git = "https://github.com/ndepalma/kinect_dk" }
 ```
 
 ## Quick start

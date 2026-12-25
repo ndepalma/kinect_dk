@@ -3,6 +3,7 @@ name = "k4a-depth-msft"
 description = "Optional FFI backend to Microsoft's closed libdepthengine (Linux/Windows), used as a reference oracle"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 license.workspace = true
 

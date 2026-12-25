@@ -3,6 +3,7 @@ name = "k4a-transform"
 description = "Azure Kinect camera models: mode-specific intrinsics, project/unproject, point clouds"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 license.workspace = true
 

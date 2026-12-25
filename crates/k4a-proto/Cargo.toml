@@ -3,6 +3,7 @@ name = "k4a-proto"
 description = "Wire protocol for the Azure Kinect DK: command packets, modes, IMU payloads (no I/O)"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
