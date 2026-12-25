@@ -26,6 +26,9 @@ default = ["usb"]
 ## Talk to the device over USB (via `nusb`). Without it you still get the depth
 ## engine, calibration parsing, and transforms, e.g. to decode recorded raw frames.
 usb = ["dep:nusb", "dep:log"]
+## The `k4a-viewer` binary: a small live window showing depth and IR.
+## Off by default; install with `cargo install k4a --features viewer`.
+viewer = ["usb", "dep:minifb"]
 
 [dependencies]
 nusb = { workspace = true, optional = true }
@@ -34,10 +37,17 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
+# X11 only (loaded at runtime, no -dev packages needed); Wayland desktops run it via XWayland.
+minifb = { version = "0.29", optional = true, default-features = false, features = ["x11"] }
 
 [dev-dependencies]
 env_logger.workspace = true
 k4a-depth-ref = { path = "dev/k4a-depth-ref" }
+
+[[bin]]
+name = "k4a-viewer"
+path = "src/bin/k4a-viewer.rs"
+required-features = ["viewer"]
 
 [[example]]
 name = "info"
@@ -86,5 +96,5 @@ rayon = "1.11"
 env_logger = "0.11"
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["usb"]
 rustdoc-args = ["--cfg", "docsrs"]

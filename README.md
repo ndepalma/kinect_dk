@@ -10,6 +10,9 @@ captures, and the SDK turns them into depth and IR images. `k4a::depth` does tha
 CPU, fast enough on a recent Mac for every mode at the camera's full frame rate
 (see [Benchmarks](#benchmarks)).
 
+To see it working with your camera, install the [live viewer](#live-viewer):
+`cargo install k4a --features viewer`, then run `k4a-viewer`.
+
 > Not affiliated with or endorsed by Microsoft. "Azure Kinect" is a Microsoft trademark.
 
 ## Features
@@ -22,6 +25,7 @@ CPU, fast enough on a recent Mac for every mode at the camera's full frame rate
 | Raw depth capture, all 5 modes, 5/15/30 fps | `k4a::usb`, `k4a` | ✅ tested on hardware, no dropped frames |
 | Depth engine: raw → depth (mm) + IR | `k4a::depth` | ✅ IR identical to Microsoft's engine; depth within Microsoft's own frame-to-frame noise ([accuracy](#accuracy-vs-microsofts-depth-engine)) |
 | Camera model, unprojection, point clouds | `k4a::transform` | ✅ port of libk4a's transformation code |
+| Live depth + IR viewer | `k4a-viewer` binary (feature `viewer`) | ✅ tested on hardware (macOS) |
 | Color camera, depth↔color registration, capture sync | | not yet |
 | GPU depth backend, MKV recording | | not yet |
 
@@ -43,29 +47,60 @@ CPU, fast enough on a recent Mac for every mode at the camera's full frame rate
 - To run the tests: a C compiler, because they build a C reference implementation
   (see [Verification](#verification)).
 
-## Building
+## Live viewer
+
+A small window for checking that a camera works: depth on the left, IR on the right.
+It is optional and not built unless you ask for it:
 
 ```sh
-git clone https://github.com/ndepalma/kinect_dk kinect_dk
-cd kinect_dk
-cargo build --release
-cargo test --workspace
+cargo install k4a --features viewer
+k4a-viewer            # NFOV unbinned at 30 fps
+k4a-viewer wfov       # modes: nfov (default), nfov2x2, wfov, wfov2x2, pir
+k4a-viewer nfov 15    # optional frame rate: 5, 15 or 30
 ```
 
-To use it from another project:
+- **Depth** is coloured over the mode's operating range: red is near, blue is far, black
+  means no reading.
+- **Hover** over either image to read the depth in metres at that pixel in the title bar,
+  along with the frame rate, decode time and sensor temperature.
+- **Esc** or closing the window quits.
+
+It uses [`minifb`](https://crates.io/crates/minifb): 3 crates in total on macOS and 6 on
+Linux, counting `minifb` itself. On Linux it needs an X11 session or XWayland; so far it
+is tested only on macOS. From a checkout, run it with
+`cargo run --release --features viewer --bin k4a-viewer`.
+
+## Using the library
 
 ```toml
 [dependencies]
 k4a = "0.1"
 ```
 
-The `usb` feature (on by default) provides device access. To use only the depth engine,
-calibration parsing and transforms, for example to decode frames recorded on another
-machine, turn it off and skip the USB stack:
+### Cargo features
+
+| Feature | Default | Adds |
+|---|---|---|
+| `usb` | on | Device access over USB (via `nusb`): `Device`, depth and IMU streams |
+| `viewer` | off | The `k4a-viewer` binary (via `minifb`); turns on `usb` |
+
+Library users never build the viewer or its dependencies; it only exists for
+`cargo install k4a --features viewer`. To use only the depth engine, calibration parsing
+and transforms, for example to decode frames recorded on another machine, turn off the
+defaults and skip the USB stack:
 
 ```toml
 [dependencies]
 k4a = { version = "0.1", default-features = false }
+```
+
+## Building from source
+
+```sh
+git clone https://github.com/ndepalma/kinect_dk kinect_dk
+cd kinect_dk
+cargo build --release
+cargo test --workspace
 ```
 
 ## Quick start
@@ -154,6 +189,8 @@ depth and IMU streams); the layers underneath are public modules:
 | `k4a::usb` | USB transport over `nusb`: commands, bulk streaming, the two microcontrollers (feature `usb`) |
 | `k4a::depth` | Depth engine: unpacking, calibration, filtering, phase unwrapping, lens model |
 | `k4a::transform` | Mode-specific intrinsics, project/unproject, point clouds |
+
+The viewer is `src/bin/k4a-viewer.rs`.
 
 Two helper crates under `dev/` are part of the workspace but never published:
 
