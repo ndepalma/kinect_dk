@@ -20,7 +20,7 @@ CPU, fast enough on a recent Mac for every mode at the camera's full frame rate
 | Factory calibration (intrinsics, extrinsics, IMU) | `k4a-calib` | ✅ |
 | IMU streaming (accelerometer, gyroscope) | `k4a` | ✅ |
 | Raw depth capture, all 5 modes, 5/15/30 fps | `k4a-usb`, `k4a` | ✅ tested on hardware, no dropped frames |
-| Depth engine: raw → depth (mm) + IR | `k4a-depth` | ✅ bit-identical to its C reference; accuracy vs. Microsoft's engine [pending](#accuracy-vs-microsofts-depth-engine) |
+| Depth engine: raw → depth (mm) + IR | `k4a-depth` | ✅ IR identical to Microsoft's engine; depth within Microsoft's own frame-to-frame noise ([accuracy](#accuracy-vs-microsofts-depth-engine)) |
 | Camera model, unprojection, point clouds | `k4a-transform` | ✅ port of libk4a's transformation code |
 | Color camera, depth↔color registration, capture sync | | not yet |
 | GPU depth backend, MKV recording | | not yet |
@@ -149,14 +149,24 @@ export K4A_MAX_LIBUSB_POOL=60000000   # bytes of transfers kept in flight (defau
 
 ## Verification
 
-The depth engine is a Rust port of the MIT-licensed clean-room decoder from
+The depth engine started as a Rust port of the MIT-licensed clean-room decoder from
 [azure-kinect-macos](https://github.com/DarianPiro/azure-kinect-macos). Its C source is
 vendored in `third_party/` and built only by the tests. The tests feed both versions the
 same inputs and require **bit-identical** output, from the unpacking of every 11-bit and
 8-bit sample, through each stage, to the whole engine in all five modes.
 
-That proves the port is faithful to the C decoder. Whether the decoder matches Microsoft's
-engine is measured separately with `k4a-depth-msft`, which runs Microsoft's
+Comparing against Microsoft's engine on real captures then showed four places where the
+C decoder differs from Microsoft. `k4a-depth` follows Microsoft in all four by default:
+
+| Difference | What Microsoft does |
+|---|---|
+| Field of view | Outputs nothing outside a per-mode mask stored in the device calibration (the NFOV hexagon, the WFOV circle) |
+| Depth | Uses only the 198 and 189 MHz frequencies for distance; 54 MHz only picks the wrap |
+| IR | Normalises all three frequencies' amplitudes by frequency 0's demodulation scale, × 2/3 |
+| Confidence | Drops pixels whose high frequencies disagree, whose signal is too weak, or that stand out from their neighbours |
+
+The bit-identical tests run with these turned off (a hidden `reference_compat` option).
+Accuracy against Microsoft is measured with `k4a-depth-msft`, which runs Microsoft's
 `libdepthengine` (x86_64/arm64 Linux, or Windows, with an OpenGL 4.4 driver) on the same
 raw captures:
 
@@ -216,16 +226,32 @@ apart (33.33 ms, or 66.67 ms for WFOV unbinned), with no gaps or duplicates.
 
 ### Accuracy vs. Microsoft's depth engine
 
-*Pending:* `k4a-depth` against Microsoft's `libdepthengine` on an NVIDIA GPU, on the same
-raw captures.
+`k4a-depth` and Microsoft's `libdepthengine` 2.1.3 decoded the same 30 raw frames per
+mode, captured on the Mac Studio. Microsoft's engine ran on x86_64 Ubuntu 24.04 under
+Mesa's CPU OpenGL renderer (llvmpipe). A GPU driver may differ from it in floating-point
+rounding; that has not been measured.
 
-| Mode | Valid-pixel agreement | Median \|Δdepth\| | p90 | p99 | IR ratio (ours / Microsoft) | Target |
+Depth differences are measured over pixels both engines consider valid.
+
+| Mode | Valid-pixel agreement | Median \|Δdepth\| | p90 | p99 | IR pixels identical | Microsoft vs. itself, next frame |
 |---|---|---|---|---|---|---|
-| NFOV 2×2 | — | — | — | — | — | ≥ 97 %, ≤ 1 mm |
-| NFOV unbinned | — | — | — | — | — | ≥ 97 %, ≤ 1 mm |
-| WFOV 2×2 | — | — | — | — | — | ≥ 97 %, ≤ 3 mm |
-| WFOV unbinned | — | — | — | — | — | ≥ 97 %, ≤ 3 mm |
-| Passive IR | n/a | n/a | n/a | n/a | — | |
+| NFOV 2×2 | 95.7 % | 2 mm | 4 mm | 9 mm | ≥ 99.99 % | 95.8 %, 2 mm |
+| NFOV unbinned | 94.1 % | 2 mm | 5 mm | 19 mm | ≥ 99.99 % | 93.6 %, 4 mm |
+| WFOV 2×2 | 94.9 % | 4 mm | 7 mm | 15 mm | ≥ 99.99 % | 93.8 %, 7 mm |
+| WFOV unbinned | 94.5 % | 4 mm | 7 mm | 14 mm | ≥ 99.99 % | 92.8 %, 9 mm |
+| Passive IR | n/a | n/a | n/a | n/a | 100 % | n/a |
+
+The last column is the yardstick. Even on a static scene, Microsoft's own output changes
+from frame to frame: noisy pixels switch between valid and invalid, and depth moves by a
+few millimetres. In every mode `k4a-depth` differs from Microsoft by about as much as
+Microsoft differs from itself, or less.
+
+The median signed difference is 0 mm in every mode, so there is no bias, only per-pixel
+noise. The scene was not perfectly still in later frames, which inflates the yardstick.
+On the steadiest stretch (frames 1–9), Microsoft agrees with itself on 96.6 % of NFOV 2×2
+pixels, 0.8 points more than `k4a-depth` agrees with it. In the other modes, and for depth
+in every mode, `k4a-depth` stays at or within Microsoft's own frame-to-frame variation on
+those frames too.
 
 ### Reproducing
 

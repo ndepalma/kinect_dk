@@ -7,6 +7,12 @@ use crate::wire::{self, Footer};
 use crate::{DepthError, Result};
 use k4a_proto::DepthMode;
 
+/// `invalid` bit for a saturated tap (other causes set bit 0).
+const INVALID_SATURATED: u8 = 2;
+
+/// IR = this × Σ (frequency-0-normalised amplitude), matching Microsoft's engine.
+const MSFT_IR_SCALE: f64 = 2.0 / 3.0;
+
 /// Passive-IR samples are signed counts: negatives clamp to 0, saturation reads 32767.
 pub const PASSIVE_IR_MAX: u16 = 32767;
 
@@ -16,11 +22,29 @@ pub struct DepthOptions {
     pub enable_filter: bool,
     /// Zero depth at pixels the filter judged to straddle an edge. Needs `enable_filter`.
     pub enable_edge_mask: bool,
+    /// Zero depth and IR outside the calibration's field-of-view mask (the NFOV
+    /// hexagon / WFOV circle), as Microsoft's engine does.
+    pub enable_fov_mask: bool,
+    /// Zero depth where the two high frequencies disagree, the signal is too
+    /// weak, or the pixel is an outlier against its neighbours, approximating
+    /// Microsoft's confidence mask (see [`stages::ConfidenceParams`]).
+    pub enable_confidence_mask: bool,
+    /// Combine frequencies like the clean-room C reference (equal three-way
+    /// average for depth and IR) instead of like Microsoft's engine. For
+    /// differential tests against the C reference.
+    #[doc(hidden)]
+    pub reference_compat: bool,
 }
 
 impl Default for DepthOptions {
     fn default() -> Self {
-        Self { enable_filter: true, enable_edge_mask: true }
+        Self {
+            enable_filter: true,
+            enable_edge_mask: true,
+            enable_fov_mask: true,
+            enable_confidence_mask: true,
+            reference_compat: false,
+        }
     }
 }
 
@@ -39,6 +63,8 @@ pub struct DepthEngine {
     freq: Vec<FrequencyCal>, // empty for passive IR
     filter: Option<FilterParams>,
     cos_map: Vec<f64>,
+    /// 1 = outside the field of view (empty when the mask is disabled or absent).
+    fov_outside: Vec<u8>,
     // reusable buffers
     taps: [Vec<i32>; 3],
     invalid: Vec<u8>,
@@ -46,6 +72,7 @@ pub struct DepthEngine {
     im: Vec<f64>,
     amplitude: Vec<f64>,
     amplitude_sum: Vec<f64>,
+    amplitude_min: Vec<f64>,
     phase: [Vec<f64>; 3],
     scratch: FilterScratch,
 }
@@ -62,12 +89,14 @@ impl DepthEngine {
             freq: Vec::new(),
             filter: FilterParams::for_mode(mode),
             cos_map: Vec::new(),
+            fov_outside: Vec::new(),
             taps: Default::default(),
             invalid: vec![0; n],
             r: Vec::new(),
             im: Vec::new(),
             amplitude: Vec::new(),
             amplitude_sum: Vec::new(),
+            amplitude_min: Vec::new(),
             phase: Default::default(),
             scratch: FilterScratch::default(),
         };
@@ -99,9 +128,17 @@ impl DepthEngine {
             }
             e.freq.push(FrequencyCal { captures, spatial, p0: p0.phase_rad });
         }
+        if options.enable_fov_mask
+            && let Some(mask) = blob.fov_mask(cal_mode)?
+        {
+            if mask.width != w || mask.height != h {
+                return Err(DepthError::Calibration("FOV mask does not match mode"));
+            }
+            e.fov_outside = mask.outside_map();
+        }
         let (ox, oy) = offsets.expect("three frequencies loaded");
         e.cos_map = stages::lens_cos_map(&geometry, (ox as u32, oy as u32), info.grid_bin, (info.width, info.height))?;
-        for v in [&mut e.r, &mut e.im, &mut e.amplitude, &mut e.amplitude_sum] {
+        for v in [&mut e.r, &mut e.im, &mut e.amplitude, &mut e.amplitude_sum, &mut e.amplitude_min] {
             *v = vec![0.0; n];
         }
         e.phase = std::array::from_fn(|_| vec![0.0; n]);
@@ -119,7 +156,7 @@ impl DepthEngine {
     fn load_tap(&mut self, raw: &[u8], f: u32, t: usize) -> Result<()> {
         let p = wire::decode_plane(&self.info, raw, f, t as u32)?;
         for (inv, &s) in self.invalid.iter_mut().zip(&p.saturated) {
-            *inv |= s;
+            *inv |= s * INVALID_SATURATED;
         }
         self.taps[t] = p.samples;
         Ok(())
@@ -161,6 +198,8 @@ impl DepthEngine {
 
         let temps = footer?;
         self.amplitude_sum.fill(0.0);
+        self.amplitude_min.fill(f64::INFINITY);
+        let mut ab_scale0 = None;
         let dims = (self.info.width, self.info.height);
         for f in 0..3usize {
             for t in 0..3 {
@@ -192,14 +231,44 @@ impl DepthEngine {
                 let inv = self.options.enable_edge_mask.then_some(&mut self.invalid[..]);
                 stages::filter(fp, &mut self.phase[f], &self.amplitude, dims, inv, &mut self.scratch)?;
             }
-            for (s, a) in self.amplitude_sum.iter_mut().zip(&self.amplitude) {
-                *s += a;
+            // IR weight: Microsoft normalises every frequency's amplitude by
+            // frequency 0's demodulation scale (fitted against its output to 4 digits).
+            let ab0 = *ab_scale0.get_or_insert(basis.ab_scale);
+            let weight = if self.options.reference_compat { 1.0 } else { basis.ab_scale / ab0 };
+            for ((s, m), a) in self.amplitude_sum.iter_mut().zip(self.amplitude_min.iter_mut()).zip(&self.amplitude) {
+                *s += a * weight;
+                *m = m.min(*a);
             }
         }
 
         let radial = &mut self.r;
-        stages::unwrap([&self.phase[0], &self.phase[1], &self.phase[2]], &MODULATION_FREQ_10KHZ, radial)?;
+        let phases = [&self.phase[0][..], &self.phase[1][..], &self.phase[2][..]];
+        if self.options.reference_compat {
+            stages::unwrap(phases, &MODULATION_FREQ_10KHZ, radial)?;
+        } else {
+            stages::unwrap_high_freq(phases, &MODULATION_FREQ_10KHZ, radial)?;
+        }
+        let confidence = (self.options.enable_confidence_mask && !self.options.reference_compat)
+            .then(stages::ConfidenceParams::default);
+        if let Some(cp) = &confidence {
+            let hf = [MODULATION_FREQ_10KHZ[0], MODULATION_FREQ_10KHZ[1]];
+            stages::unwrap_confidence(cp, [phases[0], phases[1]], hf, radial, &self.amplitude_min, &mut self.invalid);
+        }
         stages::project(radial, &self.cos_map);
+        // Applied after the filter so it cannot change the filter's result inside the field of view.
+        if !self.fov_outside.is_empty() {
+            for (inv, &out) in self.invalid.iter_mut().zip(&self.fov_outside) {
+                *inv |= out;
+            }
+            for (a, &out) in self.amplitude_sum.iter_mut().zip(&self.fov_outside) {
+                if out != 0 {
+                    *a = 0.0;
+                }
+            }
+        }
+        if let Some(cp) = &confidence {
+            stages::outlier_mask(cp, radial, &mut self.invalid, dims);
+        }
 
         if let Some(d) = depth_mm {
             for ((o, &inv), &r) in d[..n].iter_mut().zip(&self.invalid).zip(radial.iter()) {
@@ -207,8 +276,16 @@ impl DepthEngine {
             }
         }
         if let Some(out) = ir {
-            for (o, &a) in out[..n].iter_mut().zip(&self.amplitude_sum) {
-                *o = to_u16(a / 3.0 * AB_SCALE, 65535.0);
+            let compat = self.options.reference_compat;
+            let scale = if compat { AB_SCALE / 3.0 } else { MSFT_IR_SCALE };
+            for (k, (o, &a)) in out[..n].iter_mut().zip(&self.amplitude_sum).enumerate() {
+                let in_fov = self.fov_outside.get(k).is_none_or(|&x| x == 0);
+                // Microsoft marks saturated pixels with full-scale IR.
+                *o = if !compat && in_fov && self.invalid[k] & INVALID_SATURATED != 0 {
+                    u16::MAX
+                } else {
+                    to_u16(a * scale, 65535.0)
+                };
             }
         }
         Ok(temps)

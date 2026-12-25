@@ -17,3 +17,4 @@ depthengine_2_0.dll
 
 # OS / editor
 .DS_Store
+/results*.gz

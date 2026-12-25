@@ -50,6 +50,9 @@ pub fn temp_poly(c: &[f32; 8], t: &Footer) -> f64 {
 pub struct DemodBasis {
     pub r: [f64; 3],
     pub i: [f64; 3],
+    /// The pseudo-inverse scale the basis was renormalised by. Microsoft's IR
+    /// normalises every frequency by frequency 0's value instead of its own.
+    pub ab_scale: f64,
 }
 
 /// Least-squares demodulation basis (renormalised pseudo-inverse) for one
@@ -81,7 +84,7 @@ pub fn demod_basis(gain: &[f64; 3], phase_off: &[f64; 3], binning_shift: u32) ->
         return Err(DepthError::Calibration("demodulation basis has no scale"));
     }
     let scale = 1.0 / (ab_scale * (1u32 << binning_shift) as f64);
-    Ok(DemodBasis { r: pinv[0].map(|v| v * scale), i: pinv[1].map(|v| v * scale) })
+    Ok(DemodBasis { r: pinv[0].map(|v| v * scale), i: pinv[1].map(|v| v * scale), ab_scale })
 }
 
 /// Project three tap planes onto (R, I) pixel by pixel.
@@ -340,8 +343,30 @@ pub fn wrap_search_count(f: &[u32; 3]) -> u32 {
     f[2].checked_div(g).unwrap_or(0)
 }
 
-/// Combine three wrapped phase fields into radial distance (along the pixel ray).
+/// Combine three wrapped phase fields into radial distance (along the pixel ray),
+/// averaging the three per-frequency estimates equally (the clean-room C reference).
 pub fn unwrap(phase: [&[f64]; 3], freqs: &[u32; 3], out_radial_mm: &mut [f64]) -> Result<()> {
+    unwrap_with(phase, freqs, out_radial_mm, |cand, d0, d1| (cand + d0 + d1) / 3.0)
+}
+
+/// Like [`unwrap`], but the distance comes from the two high frequencies only,
+/// weighted by inverse phase-noise variance (∝ f²); the low frequency only picks
+/// the wrap. This matches Microsoft's engine: against its output the low
+/// frequency's estimate gets ~0 weight, and including it biases depth by
+/// 5–11 mm (`golden_probe`).
+pub fn unwrap_high_freq(phase: [&[f64]; 3], freqs: &[u32; 3], out_radial_mm: &mut [f64]) -> Result<()> {
+    let (w0, w1) = ((freqs[0] as f64).powi(2), (freqs[1] as f64).powi(2));
+    unwrap_with(phase, freqs, out_radial_mm, move |_cand, d0, d1| (w0 * d0 + w1 * d1) / (w0 + w1))
+}
+
+/// Wrap search shared by the unwrap variants; `combine(d2, d0, d1)` turns the
+/// chosen wrap's three per-frequency distances into the output.
+fn unwrap_with(
+    phase: [&[f64]; 3],
+    freqs: &[u32; 3],
+    out_radial_mm: &mut [f64],
+    combine: impl Fn(f64, f64, f64) -> f64 + Sync,
+) -> Result<()> {
     let range = freqs.map(unambiguous_range_mm);
     if range.iter().any(|&r| r <= 0.0) {
         return Err(DepthError::Arg("zero modulation frequency"));
@@ -363,12 +388,96 @@ pub fn unwrap(phase: [&[f64]; 3], freqs: &[u32; 3], out_radial_mm: &mut [f64]) -
             let res = e0 * e0 + e1 * e1;
             if best_res < 0.0 || res < best_res {
                 best_res = res;
-                best = (cand + d0 + d1) / 3.0;
+                best = combine(cand, d0, d1);
             }
         }
         *out = best;
     });
     Ok(())
+}
+
+// ------------------------------------------------------------------ confidence
+
+/// Thresholds for [`confidence_masks`], fitted to Microsoft's valid mask on
+/// real captures (`golden_probe` / feature fits): with them, our mask's
+/// disagreement with Microsoft's drops to about Microsoft's own frame-to-frame
+/// mask variation. One set fits all four ToF modes within 0.2 points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfidenceParams {
+    /// Max |d(198 MHz) − d(189 MHz)| at the chosen wrap, mm: larger means the
+    /// two precise frequencies disagree, so the wrap choice is unreliable.
+    pub max_high_freq_disagreement_mm: f64,
+    /// Min calibrated amplitude over the three frequencies.
+    pub min_amplitude: f64,
+    /// Outlier test against the valid 8-neighbours' depth range: invalid if the
+    /// mean of |z − min| and |z − max| exceeds `outlier_avg_mm` and
+    /// |z − min| exceeds `outlier_min_mm` (flying pixels, isolated noise).
+    pub outlier_avg_mm: f64,
+    pub outlier_min_mm: f64,
+}
+
+impl Default for ConfidenceParams {
+    fn default() -> Self {
+        Self { max_high_freq_disagreement_mm: 60.0, min_amplitude: 2.0, outlier_avg_mm: 80.0, outlier_min_mm: 20.0 }
+    }
+}
+
+/// Stage 1 of the confidence mask, run on radial distance before projection:
+/// marks pixels whose two high frequencies disagree, or whose weakest
+/// frequency has too little signal. Bits are only ever set.
+pub fn unwrap_confidence(
+    p: &ConfidenceParams,
+    phase: [&[f64]; 2],
+    freqs: [u32; 2],
+    radial_mm: &[f64],
+    amplitude_min: &[f64],
+    invalid: &mut [u8],
+) {
+    let range = freqs.map(unambiguous_range_mm);
+    invalid.par_iter_mut().with_min_len(PAR_CHUNK).enumerate().for_each(|(k, inv)| {
+        let r = radial_mm[k];
+        let d: [f64; 2] = std::array::from_fn(|f| {
+            let w = phase[f][k] / TAU * range[f];
+            w + ((r - w) / range[f]).round() * range[f]
+        });
+        if (d[0] - d[1]).abs() > p.max_high_freq_disagreement_mm || amplitude_min[k] < p.min_amplitude {
+            *inv |= 1;
+        }
+    });
+}
+
+/// Stage 2 of the confidence mask, run on projected depth after every other
+/// invalidation: marks valid pixels that sit far from the depth range of their
+/// valid 8-neighbours. Pixels without valid neighbours are kept.
+pub fn outlier_mask(p: &ConfidenceParams, depth_mm: &[f64], invalid: &mut [u8], (width, height): (u32, u32)) {
+    let (w, h) = (width as usize, height as usize);
+    let snapshot: Vec<bool> = invalid.iter().map(|&v| v != 0).collect();
+    invalid.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, cell) in row.iter_mut().enumerate() {
+            let c = y * w + x;
+            if snapshot[c] {
+                continue;
+            }
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let k = ny * w + nx;
+                    if k != c && !snapshot[k] {
+                        lo = lo.min(depth_mm[k]);
+                        hi = hi.max(depth_mm[k]);
+                    }
+                }
+            }
+            if lo > hi {
+                continue; // no valid neighbour
+            }
+            let z = depth_mm[c];
+            let (dmin, dmax) = ((z - lo).abs(), (z - hi).abs());
+            if (dmin + dmax) / 2.0 > p.outlier_avg_mm && dmin > p.outlier_min_mm {
+                *cell |= 1;
+            }
+        }
+    });
 }
 
 // ------------------------------------------------------------------------ lens

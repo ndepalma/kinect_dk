@@ -12,6 +12,8 @@ pub const BLOCK_GEOMETRIC: u8 = 71;
 pub const BLOCK_P0_TABLE: u8 = 80;
 pub const BLOCK_SPATIAL_TEMP: u8 = 83;
 pub const BLOCK_GLOBAL_TEMP: u8 = 84;
+/// Per-mode field-of-view mask: one inclusive `[first, last]` column range per output row.
+pub const BLOCK_FOV_MASK: u8 = 70;
 
 /// At most three captures share one (mode, frequency) temperature key.
 pub const MAX_TEMP_CAPTURES: usize = 3;
@@ -46,6 +48,13 @@ const SPATIAL_ROW_COEFF_OFF: usize = 0x48;
 const SPATIAL_COL_COEFF_OFF: usize = 0x58;
 const SPATIAL_BASE_TEMP_OFF: usize = 0x80;
 const SPATIAL_TABLE_OFF: usize = 0x90;
+
+const FOV_MODE_OFF: usize = 0x18;
+const FOV_HEIGHT_OFF: usize = 0x20;
+const FOV_WIDTH_OFF: usize = 0x22;
+const FOV_ROWS_OFF: usize = 0x28;
+/// Row range value meaning "no valid pixel in this row".
+const FOV_ROW_EMPTY: u16 = 0xFFFF;
 
 const P0_MODE_OFF: usize = 0x18;
 const P0_FREQ_IDX_OFF: usize = 0x19; // 1-based on disk, unlike every other block
@@ -228,6 +237,38 @@ impl<'a> Blob<'a> {
         })
     }
 
+    /// The field-of-view mask for a calibration mode, if the blob has one.
+    ///
+    /// Microsoft's engine outputs nothing (depth or IR) outside it: the NFOV
+    /// hexagon and the WFOV circle.
+    pub fn fov_mask(&self, calibration_mode: u8) -> Result<Option<FovMask>> {
+        let b = self.bytes;
+        let Some((off, size)) = self
+            .find(BLOCK_FOV_MASK, None)
+            .find(|&(off, size)| size as usize > FOV_ROWS_OFF && b[off + FOV_MODE_OFF] == calibration_mode)
+        else {
+            return Ok(None);
+        };
+        let (height, width) = (u16_at(b, off + FOV_HEIGHT_OFF), u16_at(b, off + FOV_WIDTH_OFF));
+        if size as usize != FOV_ROWS_OFF + 4 * height as usize {
+            return Err(DepthError::Calibration("FOV mask block size disagrees with its height"));
+        }
+        let rows = (0..height as usize)
+            .map(|r| {
+                let o = off + FOV_ROWS_OFF + r * 4;
+                let (first, last) = (u16_at(b, o), u16_at(b, o + 2));
+                if first == FOV_ROW_EMPTY || last == FOV_ROW_EMPTY {
+                    Ok(None)
+                } else if first > last || last >= width {
+                    Err(DepthError::Calibration("FOV mask row range out of bounds"))
+                } else {
+                    Ok(Some((first, last)))
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(FovMask { width, height, rows }))
+    }
+
     /// Expand the P0 phase-offset table for (calibration mode, 0-based frequency index).
     pub fn p0_table(&self, calibration_mode: u8, freq: u8) -> Result<P0Table> {
         if freq > 2 {
@@ -290,6 +331,29 @@ fn expand_p0(n_rows: u16, n_cols: u16, row: impl Fn(usize) -> f32, col: impl Fn(
         }
     }
     out
+}
+
+/// Field-of-view mask (block 70) at a mode's output resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FovMask {
+    pub width: u16,
+    pub height: u16,
+    /// Inclusive valid column range per row; `None` = the whole row is outside.
+    pub rows: Vec<Option<(u16, u16)>>,
+}
+
+impl FovMask {
+    /// Row-major `width × height` map: 1 outside the field of view, 0 inside.
+    pub fn outside_map(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let mut m = vec![1u8; w * self.height as usize];
+        for (r, range) in self.rows.iter().enumerate() {
+            if let Some((first, last)) = *range {
+                m[r * w + first as usize..=r * w + last as usize].fill(0);
+            }
+        }
+        m
+    }
 }
 
 /// Pinhole + Brown–Conrady intrinsics on the calibration grid.

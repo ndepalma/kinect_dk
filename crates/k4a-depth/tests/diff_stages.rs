@@ -170,7 +170,14 @@ fn whole_engine_matches_reference_for_every_mode() {
         let raw = random_frame(&info, 200 + i as u64);
         let tof = info.calibration_mode.is_some();
 
-        for opts in [DepthOptions::default(), DepthOptions { enable_filter: false, enable_edge_mask: false }] {
+        // The C reference has no FOV mask and averages all three frequencies.
+        let base = DepthOptions {
+            enable_fov_mask: false,
+            reference_compat: true,
+            enable_confidence_mask: false,
+            ..DepthOptions::default()
+        };
+        for opts in [base, DepthOptions { enable_filter: false, enable_edge_mask: false, ..base }] {
             let mut ours = DepthEngine::new(&blob, mode, opts).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
             let mut theirs = RefEngine::new(&blob, info.reference_index(), opts.enable_filter, opts.enable_edge_mask)
                 .unwrap_or_else(|e| panic!("{mode:?}: C create failed {e}"));
