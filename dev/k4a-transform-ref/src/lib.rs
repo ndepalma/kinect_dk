@@ -298,6 +298,43 @@ impl RefTransformation {
     }
 }
 
+impl RefTransformation {
+    /// As [`RefTransformation::depth_image_to_color_camera_custom16`] with an 8-bit custom image.
+    pub fn depth_image_to_color_camera_custom8(
+        &self,
+        depth: &[u16],
+        custom: &[u8],
+        interpolation: c_int,
+        invalid: u8,
+    ) -> Option<(Vec<u16>, Vec<u8>)> {
+        let (dw, dh) = self.depth;
+        let (cw, ch) = self.color;
+        assert_eq!(depth.len(), (dw * dh) as usize);
+        assert_eq!(custom.len(), depth.len());
+        let mut out = vec![0u16; (cw * ch) as usize];
+        let mut out_custom = vec![0u8; (cw * ch) as usize];
+        let mut out_desc = desc(cw, ch, 2, FORMAT_DEPTH16);
+        let mut out_custom_desc = desc(cw, ch, 1, FORMAT_CUSTOM8);
+        // SAFETY: buffers match their descriptors, which libk4a validates before use.
+        let r = unsafe {
+            transformation_depth_image_to_color_camera_custom(
+                self.handle,
+                depth.as_ptr().cast(),
+                &desc(dw, dh, 2, FORMAT_DEPTH16),
+                custom.as_ptr(),
+                &desc(dw, dh, 1, FORMAT_CUSTOM8),
+                out.as_mut_ptr().cast(),
+                &mut out_desc,
+                out_custom.as_mut_ptr(),
+                &mut out_custom_desc,
+                interpolation,
+                u32::from(invalid),
+            )
+        };
+        (r == K4A_RESULT_SUCCEEDED).then_some((out, out_custom))
+    }
+}
+
 impl Drop for RefTransformation {
     fn drop(&mut self) {
         // SAFETY: handle came from `transformation_create` and is destroyed once.

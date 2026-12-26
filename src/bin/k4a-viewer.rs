@@ -6,21 +6,27 @@
 //! Depth is coloured over the mode's operating range (near = red, far = blue,
 //! black = no reading); IR is next to it, then the color camera (macOS for now).
 //! Hover over the depth or IR image to read the depth in metres at that pixel in
-//! the title bar. Esc or closing the window quits.
+//! the title bar. Press F for the depth fade: the color image stays bright up
+//! close and fades to black with distance (`[` / `]` move where it reaches
+//! black). Esc or closing the window quits.
 
+use k4a::transform::Transformation;
 use k4a::{ColorConfig, ColorFrame, ColorResolution, ColorStream, DepthCapture, DepthConfig, DepthMode, Device, Fps};
-use minifb::{Key, MouseMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: k4a-viewer [mode] [fps] [--color RES | --no-color]
+usage: k4a-viewer [mode] [fps] [--color RES | --no-color] [--fade]
 
   mode         nfov (default), nfov2x2, wfov, wfov2x2, pir
   fps          5, 15 or 30 (default: the mode's maximum; wfov is limited to 15)
   --color RES  color resolution: 720p (default), 1080p, 1440p, 1536p, 2160p, 3072p
   --no-color   depth and IR only
+  --fade       start with the depth fade on
 
-Hover over the depth or IR image for the depth (or IR value) at that pixel; Esc quits.";
+Keys: F toggles the depth fade (color fades to black with distance), [ and ]
+move where it reaches black. Hover over an image for the depth (or IR value)
+at that pixel; Esc quits.";
 
 /// Widest window we lay out, in pixels; panels shrink to fit.
 const MAX_WIDTH: usize = 1800;
@@ -29,11 +35,13 @@ struct Args {
     mode: DepthMode,
     fps: Fps,
     color: Option<ColorResolution>,
+    fade: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut color = Some(ColorResolution::R720p);
+    let mut fade = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -42,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "--no-color" => color = None,
+            "--fade" => fade = true,
             "--color" => {
                 let r = it.next().ok_or_else(|| format!("--color needs a resolution\n\n{USAGE}"))?;
                 color = Some(match r.as_str() {
@@ -72,7 +81,7 @@ fn parse_args() -> Result<Args, String> {
         Some("30") => Fps::F30,
         Some(f) => return Err(format!("unsupported fps `{f}`\n\n{USAGE}")),
     };
-    Ok(Args { mode, fps, color })
+    Ok(Args { mode, fps, color, fade })
 }
 
 fn mode_label(mode: DepthMode) -> &'static str {
@@ -169,16 +178,65 @@ struct Renderer {
     /// Smoothed IR white level, so the brightness doesn't flicker frame to frame.
     ir_white: f32,
     buf: Vec<u32>,
+    fade: Fade,
+    last_color: Option<ColorFrame>,
+}
+
+/// Depth fade: the color image dimmed by distance, using depth re-rendered
+/// from the color camera's viewpoint.
+struct Fade {
+    /// `None` without color, or in passive IR (no depth).
+    transformation: Option<Transformation>,
+    on: bool,
+    /// Full brightness up to here…
+    near_mm: u16,
+    /// …fading linearly to black here.
+    far_mm: u16,
+    /// Brightness 0..=256 by depth in mm (index clamped to `far_mm`).
+    lut: Vec<u16>,
+    /// Latest depth image in the color camera's geometry.
+    depth_in_color: Option<Vec<u16>>,
+}
+
+impl Fade {
+    fn new(transformation: Option<Transformation>, on: bool, (near_mm, far_mm): (u16, u16)) -> Self {
+        let mut f = Self {
+            on: on && transformation.is_some(),
+            transformation,
+            near_mm,
+            far_mm,
+            lut: Vec::new(),
+            depth_in_color: None,
+        };
+        f.set_far(far_mm);
+        f
+    }
+
+    fn set_far(&mut self, far_mm: u16) {
+        self.far_mm = far_mm.clamp(self.near_mm + 100, 12_000);
+        let span = (self.far_mm - self.near_mm) as f32;
+        self.lut = (0..=self.far_mm)
+            .map(|d| match d {
+                0 => 0, // no depth: black
+                d if d <= self.near_mm => 256,
+                d => (256.0 * (1.0 - (d - self.near_mm) as f32 / span)) as u16,
+            })
+            .collect();
+    }
+
+    fn brightness(&self, d: u16) -> u32 {
+        u32::from(self.lut[usize::from(d.min(self.far_mm))])
+    }
 }
 
 impl Renderer {
-    fn new(mode: DepthMode, layout: Layout) -> Self {
+    fn new(mode: DepthMode, layout: Layout, fade: Fade) -> Self {
         let (near_mm, far_mm) = mode.range_mm().unwrap_or((0, 1));
         let span = (far_mm - near_mm).max(1) as f32;
         // Near = red (warm), far = blue.
         let depth_lut = (0..=(far_mm - near_mm)).map(|d| turbo(1.0 - d as f32 / span)).collect();
         let buf = vec![0; layout.width * layout.height];
-        Self { layout, near_mm, far_mm, depth_lut, ir_white: 0.0, buf }
+        Self { layout, near_mm, far_mm, depth_lut, ir_white: 0.0, buf, fade, last_color: None }
     }
 
     fn draw_depth(&mut self, cap: &DepthCapture) {
@@ -189,6 +247,10 @@ impl Renderer {
                 0 => 0,
                 d => lut[(d.clamp(near, far) - near) as usize],
             });
+        }
+        if let (true, Some(t), Some(depth)) = (self.fade.on, &self.fade.transformation, &cap.depth_mm) {
+            self.fade.depth_in_color = t.depth_image_to_color_camera(depth).ok();
+            self.redraw_color();
         }
 
         // IR: scale so the 99th percentile is white, with a square-root curve so
@@ -216,15 +278,63 @@ impl Renderer {
         });
     }
 
-    fn draw_color(&mut self, frame: &ColorFrame) {
-        if let Some(panel) = &self.layout.color
-            && frame.width as usize == panel.src_w
-        {
-            fill(&mut self.buf, self.layout.width, panel, |i| {
-                let p = &frame.data[i * 4..i * 4 + 3]; // B, G, R
-                ((p[2] as u32) << 16) | ((p[1] as u32) << 8) | p[0] as u32
-            });
+    fn draw_color(&mut self, frame: ColorFrame) {
+        self.last_color = Some(frame);
+        self.redraw_color();
+    }
+
+    /// Color panel from the latest frame, faded by the latest depth if the fade is on.
+    fn redraw_color(&mut self) {
+        let (Some(panel), Some(frame)) = (&self.layout.color, &self.last_color) else { return };
+        if frame.width as usize != panel.src_w {
+            return;
         }
+        let rgb = |i: usize| {
+            let p = &frame.data[i * 4..i * 4 + 3]; // B, G, R
+            [p[2] as u32, p[1] as u32, p[0] as u32]
+        };
+        let fade = &self.fade;
+        match (&fade.depth_in_color, fade.on) {
+            (Some(depth), true) if depth.len() * 4 == frame.data.len() => {
+                fill(&mut self.buf, self.layout.width, panel, |i| {
+                    let k = fade.brightness(depth[i]);
+                    let [r, g, b] = rgb(i).map(|c| (c * k) >> 8);
+                    (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+                });
+            }
+            _ => fill(&mut self.buf, self.layout.width, panel, |i| {
+                let [r, g, b] = rgb(i);
+                (r << 16) | (g << 8) | b
+            }),
+        }
+    }
+
+    /// F / [ / ]: returns true if the picture needs redrawing.
+    fn handle_keys(&mut self, window: &Window) -> bool {
+        if self.fade.transformation.is_none() {
+            return false;
+        }
+        let mut changed = false;
+        if window.is_key_pressed(Key::F, KeyRepeat::No) {
+            self.fade.on = !self.fade.on;
+            if !self.fade.on {
+                self.fade.depth_in_color = None;
+            }
+            changed = true;
+        }
+        let far = self.fade.far_mm as f32;
+        if window.is_key_pressed(Key::LeftBracket, KeyRepeat::Yes) {
+            self.fade.set_far((far / 1.1) as u16);
+            changed = true;
+        }
+        if window.is_key_pressed(Key::RightBracket, KeyRepeat::Yes) {
+            self.fade.set_far((far * 1.1) as u16);
+            changed = true;
+        }
+        if changed {
+            self.redraw_color();
+        }
+        changed
     }
 }
 
@@ -282,13 +392,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut depth = dev.start_depth(DepthConfig::new(mode, fps))?;
 
-    let layout = Layout::new(mode, color.as_ref().map(|c| c.config().resolution));
+    let color_res = color.as_ref().map(|c| c.config().resolution);
+    let layout = Layout::new(mode, color_res);
     let (w, h) = (layout.width, layout.height);
-    let mut r = Renderer::new(mode, layout);
+    let transformation = match (color_res, mode.range_mm()) {
+        (Some(res), Some(_)) => Some(Transformation::new(&dev.calibration()?, mode, res)?),
+        _ => None,
+    };
+    if args.fade && transformation.is_none() {
+        eprintln!("k4a-viewer: the depth fade needs both depth and color; ignoring --fade");
+    }
+    // Fade from the mode's near limit to 2.5 m by default (keys adjust it).
+    let near = mode.range_mm().map_or(500, |(n, _)| n);
+    let fade = Fade::new(transformation, args.fade, (near, 2500));
+    let mut r = Renderer::new(mode, layout, fade);
     let mut window = Window::new("k4a-viewer", w, h, WindowOptions::default())?;
     let hover = if mode == DepthMode::PassiveIr { "IR value" } else { "depth" };
+    let keys = if r.fade.transformation.is_some() { " F toggles the depth fade ([ ] adjust)," } else { "" };
     println!(
-        "k4a-viewer: {} at {} fps{}, serial {}. Hover for {hover}, Esc quits.",
+        "k4a-viewer: {} at {} fps{}, serial {}. Hover for {hover},{keys} Esc quits.",
         mode_label(mode),
         fps_value(fps),
         color.as_ref().map_or(String::new(), |c| format!(", color {:?}", c.config().resolution)),
@@ -309,7 +431,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 newest = Some(f);
             }
         }
-        let mut changed = false;
+        let mut changed = r.handle_keys(&window);
         if let Some(raw) = newest {
             let t = Instant::now();
             let cap = depth.decode(&raw)?;
@@ -326,7 +448,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(f) = newest {
                 color_rate.tick();
-                r.draw_color(&f);
+                r.draw_color(f);
                 changed = true;
             }
         }
@@ -347,7 +469,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             last_title = Instant::now();
             let color_fps = color.as_ref().map(|_| color_rate.rate);
-            window.set_title(&title(mode, cap, &r.layout, &window, depth_rate.rate, decode_ms, color_fps));
+            window.set_title(&title(mode, cap, &r, &window, depth_rate.rate, decode_ms, color_fps));
         }
     }
     depth.stop()?;
@@ -360,28 +482,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn title(
     mode: DepthMode,
     cap: &DepthCapture,
-    layout: &Layout,
+    r: &Renderer,
     window: &Window,
     fps: f64,
     decode_ms: f64,
     color_fps: Option<f64>,
 ) -> String {
+    let layout = &r.layout;
     let w = cap.width as usize;
-    let hovered = window.get_mouse_pos(MouseMode::Discard).and_then(|(x, y)| {
-        let (x, y) = (x as usize, y as usize);
-        layout.depth.iter().chain([&layout.ir]).find_map(|p| p.source_pixel(x, y))
+    let mouse = window.get_mouse_pos(MouseMode::Discard).map(|(x, y)| (x as usize, y as usize));
+    let hovered = mouse.and_then(|(x, y)| layout.depth.iter().chain([&layout.ir]).find_map(|p| p.source_pixel(x, y)));
+    // In fade mode the color panel has depth too.
+    let hovered_color = mouse.and_then(|(x, y)| {
+        let (panel, depth) = (layout.color.as_ref()?, r.fade.depth_in_color.as_ref()?);
+        let (sx, sy) = panel.source_pixel(x, y)?;
+        depth.get(sy * panel.src_w + sx).copied()
     });
     let (pixel, label) = match hovered {
         Some(p) => (p, "cursor"),
         None => ((w / 2, cap.height as usize / 2), "centre"),
     };
     let i = pixel.1 * w + pixel.0;
-    let reading = match &cap.depth_mm {
-        Some(d) if d[i] > 0 => format!("{label} {:.3} m", d[i] as f64 / 1000.0),
-        Some(_) => format!("{label} no depth"),
-        None => format!("{label} IR {}", cap.ir[i]),
+    let reading = match (&cap.depth_mm, hovered_color) {
+        (_, Some(d)) if d > 0 => format!("cursor {:.3} m", d as f64 / 1000.0),
+        (_, Some(_)) => "cursor no depth".to_owned(),
+        (Some(d), None) if d[i] > 0 => format!("{label} {:.3} m", d[i] as f64 / 1000.0),
+        (Some(_), None) => format!("{label} no depth"),
+        (None, None) => format!("{label} IR {}", cap.ir[i]),
     };
-    let color = color_fps.map_or(String::new(), |f| format!(" | color {f:.1} fps"));
+    let fade = if r.fade.on {
+        format!(" | fade {:.2}–{:.2} m", r.fade.near_mm as f64 / 1000.0, r.fade.far_mm as f64 / 1000.0)
+    } else {
+        String::new()
+    };
+    let color = color_fps.map_or(String::new(), |f| format!(" | color {f:.1} fps{fade}"));
     let range = mode
         .range_mm()
         .map(|(n, f)| format!(" | depth scale {:.2}–{:.2} m", n as f64 / 1000.0, f as f64 / 1000.0))

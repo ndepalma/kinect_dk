@@ -391,6 +391,181 @@ impl Extrinsics {
     }
 }
 
+/// How [`Transformation::depth_image_to_color_camera_custom`] resamples the
+/// custom image (depth itself is always interpolated linearly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Interpolation {
+    /// Take the value of the nearest depth pixel: right for labels and masks.
+    Nearest,
+    /// Blend the neighbouring depth pixels' values: right for IR and other intensities.
+    #[default]
+    Linear,
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+}
+
+/// Pixel types a custom image can have (libk4a's `CUSTOM8` / `CUSTOM16`).
+pub trait CustomPixel: sealed::Sealed + Copy + Send + Sync + 'static {
+    #[doc(hidden)]
+    fn to_u16(self) -> u16;
+    #[doc(hidden)]
+    fn from_interpolated(v: f32) -> Self;
+}
+
+impl CustomPixel for u8 {
+    fn to_u16(self) -> u16 {
+        u16::from(self)
+    }
+    fn from_interpolated(v: f32) -> Self {
+        (v + 0.5) as u8
+    }
+}
+
+impl CustomPixel for u16 {
+    fn to_u16(self) -> u16 {
+        self
+    }
+    fn from_interpolated(v: f32) -> Self {
+        (v + 0.5) as u16
+    }
+}
+
+/// A depth pixel's position in the color image and its depth in the color
+/// frame (`k4a_correspondence_t`); all zero when invalid.
+#[derive(Debug, Clone, Copy, Default)]
+struct Vertex {
+    uv: [f32; 2],
+    depth: f32,
+    valid: bool,
+}
+
+impl Vertex {
+    /// `transformation_interpolate_correspondences`.
+    fn mid(a: &Self, b: &Self) -> Self {
+        Self {
+            uv: [(a.uv[0] + b.uv[0]) * 0.5, (a.uv[1] + b.uv[1]) * 0.5],
+            depth: (a.depth + b.depth) * 0.5,
+            valid: a.valid & b.valid,
+        }
+    }
+}
+
+fn min2(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+fn max2(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// `transformation_interpolate_custom`.
+fn mid_custom(c1: u16, c2: u16, nearest: u16, linear: bool) -> u16 {
+    if linear { ((u32::from(c1) + u32::from(c2)) / 2) as u16 } else { nearest }
+}
+
+/// `transformation_area_function`: twice the signed area of (a, b, c).
+fn area(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (c[1] - a[1]) * (b[0] - a[0]) - (c[0] - a[0]) * (b[1] - a[1])
+}
+
+/// One quad of four neighbouring depth pixels, in clockwise order
+/// tl, tr, br, bl, after `transformation_check_valid_correspondences` has
+/// patched a single invalid corner.
+struct Quad {
+    v: [Vertex; 4],
+    c: [u16; 4],
+}
+
+impl Quad {
+    const TL: usize = 0;
+    const TR: usize = 1;
+    const BR: usize = 2;
+    const BL: usize = 3;
+
+    /// `transformation_check_valid_correspondences`: `None` if two or more
+    /// corners are invalid or the quad spans a depth discontinuity.
+    fn new(v: [Vertex; 4], c: [u16; 4], linear: bool) -> Option<Self> {
+        let (o, oc) = (v, c);
+        let (mut v, mut c) = (v, c);
+        let mut invalid = 0;
+        if !o[Self::TL].valid {
+            invalid += 1;
+            v[Self::TL] = Vertex::mid(&o[Self::TR], &o[Self::BL]);
+            c[Self::TL] = mid_custom(oc[Self::TR], oc[Self::BL], oc[Self::BR], linear);
+        }
+        if !o[Self::TR].valid {
+            invalid += 1;
+            v[Self::TR] = o[Self::BR];
+            v[Self::BR] = Vertex::mid(&o[Self::BR], &o[Self::BL]);
+            c[Self::TR] = oc[Self::BR];
+            c[Self::BR] = mid_custom(oc[Self::BR], oc[Self::BL], oc[Self::BL], linear);
+        }
+        if !o[Self::BR].valid {
+            invalid += 1;
+            v[Self::BR] = Vertex::mid(&o[Self::TR], &o[Self::BL]);
+            c[Self::BR] = mid_custom(c[Self::TR], c[Self::BL], c[Self::TL], linear);
+        }
+        if !o[Self::BL].valid {
+            invalid += 1;
+            v[Self::BL] = o[Self::BR];
+            v[Self::BR] = Vertex::mid(&o[Self::TR], &o[Self::BR]);
+            c[Self::BL] = c[Self::BR];
+            c[Self::BR] = mid_custom(c[Self::TR], c[Self::BR], c[Self::TR], linear);
+        }
+        if invalid >= 2 {
+            return None;
+        }
+        // Skip quads across a depth edge, while keeping steeply slanted surfaces:
+        // sin(120°/512) / cos(85°), see rgbz.c.
+        const SKIP_INTERPOLATION_RATIO: f32 = 0.046_934_42; // 0.04693441759f in rgbz.c (same f32)
+        let d = v.map(|x| x.depth);
+        let lo = min2(min2(d[0], d[1]), min2(d[2], d[3]));
+        let hi = max2(max2(d[0], d[1]), max2(d[2], d[3]));
+        (hi - lo <= SKIP_INTERPOLATION_RATIO * lo).then_some(Self { v, c })
+    }
+
+    /// `transformation_point_inside_quad` + `_triangle`: interpolated
+    /// (depth, custom) at `p`, or `None` outside. The quad is split along
+    /// tl–br; top/left edges are inclusive, bottom/right exclusive.
+    fn sample(&self, p: [f32; 2], linear: bool) -> Option<(f32, f32)> {
+        let (tl, br) = (&self.v[Self::TL], &self.v[Self::BR]);
+        let mut a_mid = area(tl.uv, br.uv, p);
+        let ccw = a_mid >= 0.0;
+        let k = if ccw { Self::BL } else { Self::TR };
+        let mid = &self.v[k];
+        let mut a_tl = area(mid.uv, tl.uv, p);
+        let mut a_br = area(br.uv, mid.uv, p);
+        if !ccw {
+            a_tl = -a_tl;
+            a_br = -a_br;
+            a_mid = -a_mid;
+        }
+        if !(a_tl >= 0.0 && a_br > 0.0) {
+            return None;
+        }
+        let mut w = a_tl + a_mid + a_br;
+        if w != 0.0 {
+            w = 1.0 / w;
+        }
+        let depth = (a_tl * br.depth + a_mid * mid.depth + a_br * tl.depth) * w;
+        let (c_tl, c_mid, c_br) = (self.c[Self::TL], self.c[k], self.c[Self::BR]);
+        let custom = if linear {
+            (a_tl * c_br as f32 + a_mid * c_mid as f32 + a_br * c_tl as f32) * w
+        } else if a_tl > a_mid {
+            if a_tl > a_br { c_br as f32 } else { c_tl as f32 }
+        } else if a_mid > a_br {
+            c_mid as f32
+        } else {
+            c_tl as f32
+        };
+        Some((depth, custom))
+    }
+}
+
 /// Which camera a point or pixel is expressed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Camera {
@@ -534,6 +709,94 @@ impl Transformation {
             (Camera::Color, Camera::Depth) => self.color_to_depth,
             _ => Extrinsics::IDENTITY,
         }
+    }
+
+    /// The depth image re-rendered from the color camera's viewpoint
+    /// (`k4a_transformation_depth_image_to_color_camera`): an image at the color
+    /// resolution whose pixels hold depth in millimetres (along the color
+    /// camera's axis), 0 where nothing was seen.
+    ///
+    /// Neighbouring depth pixels are drawn as small triangles and interpolated,
+    /// so the sparser depth grid fills the color grid without holes; where
+    /// surfaces overlap the nearest wins, and quads spanning a depth edge are
+    /// left empty rather than smeared across it.
+    pub fn depth_image_to_color_camera(&self, depth_mm: &[u16]) -> Result<Vec<u16>> {
+        Ok(self.depth_to_color::<u16>(depth_mm, None, Interpolation::Linear, 0)?.0)
+    }
+
+    /// [`Transformation::depth_image_to_color_camera`] that also carries a
+    /// per-depth-pixel image along (`k4a_transformation_depth_image_to_color_camera_custom`),
+    /// e.g. IR (`u16`) or a segmentation mask (`u8`). Returns (depth, custom),
+    /// both at the color resolution; custom pixels nothing landed on are `invalid`.
+    pub fn depth_image_to_color_camera_custom<T: CustomPixel>(
+        &self,
+        depth_mm: &[u16],
+        custom: &[T],
+        interpolation: Interpolation,
+        invalid: T,
+    ) -> Result<(Vec<u16>, Vec<T>)> {
+        Self::check_len(custom.len(), depth_mm.len())?;
+        self.depth_to_color(depth_mm, Some(custom), interpolation, invalid)
+    }
+
+    /// `transformation_depth_to_color`.
+    fn depth_to_color<T: CustomPixel>(
+        &self,
+        depth_mm: &[u16],
+        custom: Option<&[T]>,
+        interpolation: Interpolation,
+        invalid: T,
+    ) -> Result<(Vec<u16>, Vec<T>)> {
+        let xy = self.depth_xy_table();
+        Self::check_len(depth_mm.len(), xy.x.len())?;
+        let (dw, dh) = (xy.width as usize, xy.height as usize);
+        let (cw, ch) = (self.color.width as usize, self.color.height as usize);
+        let linear = interpolation == Interpolation::Linear;
+
+        // Every depth pixel's correspondence is independent: compute them in parallel.
+        let verts: Vec<Vertex> = depth_mm
+            .par_iter()
+            .enumerate()
+            .map(|(i, &d)| {
+                self.correspondence(xy, i, d).map_or_else(Vertex::default, |(uv, depth)| Vertex {
+                    uv,
+                    depth,
+                    valid: true,
+                })
+            })
+            .collect();
+
+        let mut out = vec![0u16; cw * ch];
+        let mut out_custom = vec![invalid; if custom.is_some() { cw * ch } else { 0 }];
+        // Drawing is order-dependent (on equal depth the first quad wins), so it
+        // stays serial and in libk4a's order.
+        for y in 1..dh {
+            for x in 1..dw {
+                let idx = [(y - 1) * dw + x - 1, (y - 1) * dw + x, y * dw + x, y * dw + x - 1];
+                let c = custom.map_or([0; 4], |cu| idx.map(|i| cu[i].to_u16()));
+                let Some(q) = Quad::new(idx.map(|i| verts[i]), c, linear) else { continue };
+                let us = q.v.map(|v| v.uv[0]);
+                let vs = q.v.map(|v| v.uv[1]);
+                let x0 = (min2(min2(us[0], us[1]), min2(us[2], us[3])).ceil() as i32).max(0) as usize;
+                let y0 = (min2(min2(vs[0], vs[1]), min2(vs[2], vs[3])).ceil() as i32).max(0) as usize;
+                let x1 = (max2(max2(us[0], us[1]), max2(us[2], us[3])).ceil() as i32).clamp(0, cw as i32) as usize;
+                let y1 = (max2(max2(vs[0], vs[1]), max2(vs[2], vs[3])).ceil() as i32).clamp(0, ch as i32) as usize;
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        let Some((d, cv)) = q.sample([px as f32, py as f32], linear) else { continue };
+                        let d = (d + 0.5) as u16;
+                        let o = &mut out[py * cw + px];
+                        if *o == 0 || d < *o {
+                            *o = d;
+                            if custom.is_some() {
+                                out_custom[py * cw + px] = T::from_interpolated(cv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((out, out_custom))
     }
 
     /// `k4a_calibration_3d_to_3d`.

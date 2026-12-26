@@ -26,10 +26,11 @@ To see it working with your camera, install the [live viewer](#live-viewer):
 | Depth engine: raw → depth (mm) + IR | `k4a::depth` | ✅ IR identical to Microsoft's engine; depth within Microsoft's own frame-to-frame noise ([accuracy](#accuracy-vs-microsofts-depth-engine)) |
 | Camera model, unprojection, point clouds | `k4a::transform` | ✅ port of libk4a's transformation code |
 | Depth↔color point conversions (all depth modes × color resolutions) | `k4a::transform::Transformation` | ✅ bit-identical to libk4a ([verification](#verification)) |
-| Live depth + IR + color viewer | `k4a-viewer` binary (feature `viewer`) | ✅ tested on hardware (macOS) |
+| Live depth + IR + color viewer, with a depth-fade mode | `k4a-viewer` binary (feature `viewer`) | ✅ tested on hardware (macOS) |
 | Color camera: all 6 resolutions (720p to 4096×3072), 5/15/30 fps | `k4a::color` (feature `color`) | ✅ macOS (AVFoundation), tested on hardware; other platforms not yet. Running alongside depth fails on ASMedia USB controllers ([details](#requirements)) |
 | Color image → depth camera (each depth pixel gets its color) | `Transformation::color_image_to_depth_camera` | ✅ bit-identical to libk4a; tested on hardware |
-| Depth image → color camera, capture sync | | not yet |
+| Depth image → color camera, with IR or other per-pixel data carried along | `Transformation::depth_image_to_color_camera[_custom]` | ✅ bit-identical to libk4a's CPU path; tested on hardware |
+| Capture sync (pairing depth and color frames by time) | | not yet |
 | GPU depth backend, MKV recording | | not yet |
 
 ### Platforms
@@ -71,6 +72,7 @@ k4a-viewer wfov             # modes: nfov (default), nfov2x2, wfov, wfov2x2, pir
 k4a-viewer nfov 15          # optional frame rate: 5, 15 or 30
 k4a-viewer --color 2160p    # color resolution: 720p (default) up to 3072p
 k4a-viewer --no-color       # depth and IR only
+k4a-viewer --fade           # start with the depth fade on (see below)
 ```
 
 - **Depth** is coloured over the mode's operating range: red is near, blue is far, black
@@ -79,6 +81,12 @@ k4a-viewer --no-color       # depth and IR only
   title bar, along with the frame rates, decode time and sensor temperature.
 - **Color** is shown on macOS; the first run asks for camera permission. Elsewhere the
   viewer shows depth and IR only.
+- **F** toggles the **depth fade**: the color image keeps its full brightness up close and
+  fades to black with distance (and where there is no depth), like a light that only
+  reaches nearby things. It renders the depth from the color camera's viewpoint
+  (`Transformation::depth_image_to_color_camera`) to dim each color pixel. **[** and **]**
+  move the distance where it reaches black (2.5 m to start); hovering over the color image
+  then shows its depth too.
 - **Esc** or closing the window quits.
 
 It uses [`minifb`](https://crates.io/crates/minifb): 3 crates in total on macOS and 6 on
@@ -155,7 +163,7 @@ cargo run --release --example pointcloud -- --live nfov           # one frame �
 cargo run --release --example raw_dump -- nfov 30 30 dumps/nfov   # raw frames + calibration
 cargo run --release --example descriptors                         # USB speed and interfaces
 cargo run --release --features color --example color -- 1080p 30 60 frame.bmp  # color → BMP
-cargo run --release --features color --example registration -- nfov 720p out/  # color mapped onto depth → BMP
+cargo run --release --features color --example registration -- nfov 720p out/  # depth ↔ color registration → BMPs
 ```
 
 Without a device, from a `raw_dump` folder:
@@ -216,7 +224,7 @@ depth and IMU streams); the layers underneath are public modules:
 | `k4a::color` | Color resolutions and frames; capture via AVFoundation on macOS (feature `color`, the only module with `unsafe`) |
 | `k4a::usb` | USB transport over `nusb`: commands, bulk streaming, the two microcontrollers (feature `usb`) |
 | `k4a::depth` | Depth engine: unpacking, calibration, filtering, phase unwrapping, lens model |
-| `k4a::transform` | Mode-specific intrinsics, project/unproject, point clouds, depth↔color conversions |
+| `k4a::transform` | Mode-specific intrinsics, project/unproject, point clouds, depth↔color registration |
 
 The viewer is `src/bin/k4a-viewer.rs`.
 
@@ -259,8 +267,11 @@ Microsoft's engine is not included and is under Microsoft's own license.
 
 `k4a::transform` is checked the same way against libk4a's own CPU transformation code
 (vendored in `third_party/Azure-Kinect-Sensor-SDK`): mode-specific intrinsics,
-depth↔color extrinsics and every point conversion must be bit-identical, for every depth
-mode and color resolution. To include your own device's calibration:
+depth↔color extrinsics, every point conversion, and both image mappings (color → depth,
+and depth → color with 8- and 16-bit custom images) must be bit-identical, for every depth
+mode and color resolution. libk4a's default depth → color path runs on the GPU through
+Microsoft's closed depth engine; the open CPU path in `rgbz.c` is the reference here. To
+include your own device's calibration:
 
 ```sh
 cargo run --example info -- --save-calibration my_calibration.json

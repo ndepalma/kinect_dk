@@ -294,3 +294,49 @@ fn color_image_to_depth_camera_matches() {
         }
     }
 }
+
+fn count_diff<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+#[test]
+fn depth_image_to_color_camera_matches() {
+    use k4a::transform::Interpolation;
+    let mut r = Rng(0xde97);
+    let mut filled_total = 0usize;
+    for (name, cal) in calibrations() {
+        for (mode, res) in image_cases() {
+            let ours = Transformation::new(&cal, mode, res).unwrap();
+            let theirs = c::RefTransformation::new(&c_calibration(&cal, mode, res)).unwrap();
+            let d = ours.camera(Camera::Depth);
+            let depth = synthetic_depth(&mut r, d.width as usize, d.height as usize);
+            let what = format!("{name}, {mode:?}, {res:?}");
+
+            let a = ours.depth_image_to_color_camera(&depth).unwrap();
+            let b = theirs.depth_image_to_color_camera(&depth).unwrap();
+            assert_eq!(count_diff(&a, &b), 0, "{what}: depth differs");
+            let filled = a.iter().filter(|&&v| v > 0).count();
+            assert!(filled > a.len() / 8, "{what}: only {filled} color pixels got depth");
+            filled_total += filled;
+
+            // IR-like 16-bit custom image, both interpolations, with an unusual invalid value.
+            let ir: Vec<u16> = (0..depth.len()).map(|_| (r.next() >> 50) as u16).collect();
+            for (interp, ci) in [(Interpolation::Linear, c::INTERP_LINEAR), (Interpolation::Nearest, c::INTERP_NEAREST)]
+            {
+                let (ad, ac) = ours.depth_image_to_color_camera_custom(&depth, &ir, interp, 0xBEEF).unwrap();
+                let (bd, bc) = theirs.depth_image_to_color_camera_custom16(&depth, &ir, ci, 0xBEEF).unwrap();
+                assert_eq!(count_diff(&ad, &bd), 0, "{what}, {interp:?}: depth differs");
+                assert_eq!(count_diff(&ac, &bc), 0, "{what}, {interp:?}: custom16 differs");
+            }
+
+            // 8-bit labels (e.g. a segmentation mask) with nearest-neighbour.
+            let labels: Vec<u8> = (0..depth.len()).map(|i| (i / 997 % 7) as u8 * 30).collect();
+            let (ad, ac) =
+                ours.depth_image_to_color_camera_custom(&depth, &labels, Interpolation::Nearest, 255).unwrap();
+            let (bd, bc) = theirs.depth_image_to_color_camera_custom8(&depth, &labels, c::INTERP_NEAREST, 255).unwrap();
+            assert_eq!(count_diff(&ad, &bd), 0, "{what}: depth differs (custom8)");
+            assert_eq!(count_diff(&ac, &bc), 0, "{what}: custom8 differs");
+        }
+    }
+    assert!(filled_total > 0);
+}

@@ -4,9 +4,12 @@
 //! `cargo run --release --features color --example registration -- [mode] [resolution] [out_dir]`
 //!
 //! mode: nfov2x2, nfov (default), wfov2x2, wfov; resolution: 720p (default) … 3072p.
-//! Writes `registered.bmp` (color as seen by the depth camera) and `edges.bmp`
-//! (the same with depth discontinuities in red, which should sit exactly on
-//! object outlines). Keep the scene still: frames are not yet paired by time.
+//! Writes, in the depth camera's geometry, `registered.bmp` (color as seen by the
+//! depth camera) and `edges.bmp` (the same with depth discontinuities in red, which
+//! should sit exactly on object outlines), and in the color camera's geometry
+//! `color_depth.bmp` (the color image tinted by the re-rendered depth, red = near,
+//! blue = far, untinted = no depth; each object should carry one even tint that
+//! stops at its outline). Keep the scene still: frames are not yet paired by time.
 
 use k4a::transform::{Camera, Transformation};
 use k4a::{ColorConfig, ColorResolution, DepthConfig, DepthMode, Device, Fps};
@@ -112,13 +115,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     write_bmp(&out.join("registered.bmp"), w, h, &registered)?;
     write_bmp(&out.join("edges.bmp"), w, h, &edges)?;
 
+    let started = std::time::Instant::now();
+    let depth_in_color = t.depth_image_to_color_camera(&depth_mm)?;
+    let took_d2c = started.elapsed();
+    let (cw, ch) = (c.width as usize, c.height as usize);
+    let mut tinted = c.data.clone();
+    for (px, &d) in tinted.chunks_mut(4).zip(&depth_in_color) {
+        if d > 0 {
+            // 0.5 m → red, 4 m → blue, blended half and half with the photo.
+            let t = ((d as f32 - 500.0) / 3500.0).clamp(0.0, 1.0);
+            let tint = [255.0 * t, 255.0 * (1.0 - (2.0 * t - 1.0).abs()), 255.0 * (1.0 - t)]; // B, G, R
+            for (ch, tv) in px[..3].iter_mut().zip(tint) {
+                *ch = ((*ch as f32 + tv) / 2.0) as u8;
+            }
+        }
+    }
+    write_bmp(&out.join("color_depth.bmp"), cw, ch, &tinted)?;
+    let covered = depth_in_color.iter().filter(|&&v| v > 0).count();
+
     let centre = h / 2 * w + w / 2;
     let dc = depth_mm[centre];
     let at = t.point_2d_to_2d([(w / 2) as f32, (h / 2) as f32], dc as f32, Camera::Depth, Camera::Color);
     println!("{mode:?} {w}x{h} + color {}x{}: {colored} of {} depth pixels got a color", c.width, c.height, w * h);
     println!("registration took {:.1} ms (includes building the ray table on first use)", took.as_secs_f64() * 1e3);
     println!("depth centre pixel at {dc} mm lands at color pixel {at:?}");
-    println!("wrote {} and {}", out.join("registered.bmp").display(), out.join("edges.bmp").display());
+    println!("depth → color: {:.1} ms, {covered} of {} color pixels have depth", took_d2c.as_secs_f64() * 1e3, cw * ch);
+    println!("wrote registered.bmp, edges.bmp and color_depth.bmp in {}", out.display());
     Ok(())
 }
 
