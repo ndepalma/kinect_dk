@@ -25,8 +25,9 @@ To see it working with your camera, install the [live viewer](#live-viewer):
 | Raw depth capture, all 5 modes, 5/15/30 fps | `k4a::usb`, `k4a` | ✅ tested on hardware, no dropped frames |
 | Depth engine: raw → depth (mm) + IR | `k4a::depth` | ✅ IR identical to Microsoft's engine; depth within Microsoft's own frame-to-frame noise ([accuracy](#accuracy-vs-microsofts-depth-engine)) |
 | Camera model, unprojection, point clouds | `k4a::transform` | ✅ port of libk4a's transformation code |
-| Live depth + IR viewer | `k4a-viewer` binary (feature `viewer`) | ✅ tested on hardware (macOS) |
-| Color camera, depth↔color registration, capture sync | | not yet |
+| Live depth + IR + color viewer | `k4a-viewer` binary (feature `viewer`) | ✅ tested on hardware (macOS) |
+| Color camera: all 6 resolutions (720p to 4096×3072), 5/15/30 fps | `k4a::color` (feature `color`) | ✅ macOS (AVFoundation), tested on hardware; other platforms not yet. Running alongside depth fails on ASMedia USB controllers ([details](#requirements)) |
+| Depth↔color registration, capture sync | | not yet |
 | GPU depth backend, MKV recording | | not yet |
 
 ### Platforms
@@ -43,26 +44,39 @@ To see it working with your camera, install the [live viewer](#live-viewer):
 - **A USB 3 (SuperSpeed) connection.** Over USB 2 the Kinect exposes only a webcam
   fallback without its command interface, and opening it fails with
   `NotSuperSpeed`. Avoid USB 2 hubs, extension cables and USB-A→C adapters.
+- **For color and depth together, avoid ASMedia USB controllers.** Microsoft lists
+  them as a [known issue](https://learn.microsoft.com/en-us/previous-versions/azure/kinect-dk/troubleshooting).
+  On one, color runs at full rate on its own but stops for good within a second of
+  depth starting, even at the lightest depth mode; depth itself is unaffected. **On a
+  Mac Studio the USB-A ports are on an ASMedia controller, so use a USB-C port**, with
+  a cable that carries USB 3 data. On the Mac Studio's USB-C ports, with or without a
+  USB 3 hub, 4096×3072 color at 15 fps ran alongside the heaviest depth mode with no
+  dropped frames. To see which controller a port uses, run
+  `system_profiler SPUSBHostDataType`: ASMedia shows `PCI Vendor ID: 0x1b21`.
 - The Kinect's own power supply.
 - To run the tests: a C compiler, because they build a C reference implementation
   (see [Verification](#verification)).
 
 ## Live viewer
 
-A small window for checking that a camera works: depth on the left, IR on the right.
+A small window for checking that a camera works: depth, IR and color side by side.
 It is optional and not built unless you ask for it:
 
 ```sh
 cargo install k4a --features viewer
-k4a-viewer            # NFOV unbinned at 30 fps
-k4a-viewer wfov       # modes: nfov (default), nfov2x2, wfov, wfov2x2, pir
-k4a-viewer nfov 15    # optional frame rate: 5, 15 or 30
+k4a-viewer                  # NFOV unbinned at 30 fps, color at 720p
+k4a-viewer wfov             # modes: nfov (default), nfov2x2, wfov, wfov2x2, pir
+k4a-viewer nfov 15          # optional frame rate: 5, 15 or 30
+k4a-viewer --color 2160p    # color resolution: 720p (default) up to 3072p
+k4a-viewer --no-color       # depth and IR only
 ```
 
 - **Depth** is coloured over the mode's operating range: red is near, blue is far, black
   means no reading.
-- **Hover** over either image to read the depth in metres at that pixel in the title bar,
-  along with the frame rate, decode time and sensor temperature.
+- **Hover** over the depth or IR image to read the depth in metres at that pixel in the
+  title bar, along with the frame rates, decode time and sensor temperature.
+- **Color** is shown on macOS; the first run asks for camera permission. Elsewhere the
+  viewer shows depth and IR only.
 - **Esc** or closing the window quits.
 
 It uses [`minifb`](https://crates.io/crates/minifb): 3 crates in total on macOS and 6 on
@@ -82,7 +96,8 @@ k4a = "0.1"
 | Feature | Default | Adds |
 |---|---|---|
 | `usb` | on | Device access over USB (via `nusb`): `Device`, depth and IMU streams |
-| `viewer` | off | The `k4a-viewer` binary (via `minifb`); turns on `usb` |
+| `color` | off | Color camera capture, `Device::start_color` (macOS via AVFoundation; other platforms return an error for now); turns on `usb` |
+| `viewer` | off | The `k4a-viewer` binary (via `minifb`); turns on `color` |
 
 Library users never build the viewer or its dependencies; it only exists for
 `cargo install k4a --features viewer`. To use only the depth engine, calibration parsing
@@ -137,6 +152,7 @@ cargo run --release --example depth -- nfov 30 60 out/            # 60 decoded d
 cargo run --release --example pointcloud -- --live nfov           # one frame → pointcloud.ply
 cargo run --release --example raw_dump -- nfov 30 30 dumps/nfov   # raw frames + calibration
 cargo run --release --example descriptors                         # USB speed and interfaces
+cargo run --release --features color --example color -- 1080p 30 60 frame.bmp  # color → BMP
 ```
 
 Without a device, from a `raw_dump` folder:
@@ -155,8 +171,16 @@ Point clouds are in millimetres in the depth camera's frame (+x right, +y down,
 ### macOS
 
 Depth and IMU use vendor-specific USB interfaces that macOS does not claim, so no root or
-driver is needed. The color camera is a standard UVC device owned by macOS's camera
-service; reading it with device timestamps will need root (not implemented yet).
+driver is needed. The color camera is a standard UVC webcam owned by macOS's camera
+service, so `k4a` reads it through AVFoundation (feature `color`). The first time, macOS
+asks for camera permission for the app running your program (Terminal, VS Code, ...);
+it can be changed later in System Settings > Privacy & Security > Camera.
+
+AVFoundation does not pass on the camera's own per-frame timestamps, so color frames
+carry a host-clock capture time (`ColorFrame::host_time`) rather than a device timestamp.
+
+Color capture is the crate's only `unsafe` code (calls into Apple's frameworks), confined
+to one module; everything else denies `unsafe`.
 
 ### Linux
 
@@ -186,6 +210,7 @@ depth and IMU streams); the layers underneath are public modules:
 |---|---|
 | `k4a::proto` | Wire protocol types and parsing, no I/O |
 | `k4a::calib` | Factory calibration JSON |
+| `k4a::color` | Color resolutions and frames; capture via AVFoundation on macOS (feature `color`, the only module with `unsafe`) |
 | `k4a::usb` | USB transport over `nusb`: commands, bulk streaming, the two microcontrollers (feature `usb`) |
 | `k4a::depth` | Depth engine: unpacking, calibration, filtering, phase unwrapping, lens model |
 | `k4a::transform` | Mode-specific intrinsics, project/unproject, point clouds |

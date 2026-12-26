@@ -1,4 +1,5 @@
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error(transparent)]
     #[cfg(feature = "usb")]
@@ -19,6 +20,9 @@ pub enum Error {
     InvalidConfig(String),
     #[error("color/IMU device not available for this Kinect")]
     NoColorDevice,
+    /// Color capture failed (camera not found, permission denied, platform not supported, ...).
+    #[error("color camera: {0}")]
+    Color(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

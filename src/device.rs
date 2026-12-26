@@ -5,6 +5,7 @@ use crate::streams::{DepthStream, ImuStream, RawDepthStream};
 use crate::usb::nusb::{self, MaybeFuture};
 use crate::usb::{ColorMcu, DepthMcu, KinectUsbInfo, UsbError};
 use crate::{Error, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Depth streaming configuration.
 #[derive(Debug, Clone, Copy)]
@@ -12,6 +13,8 @@ pub struct DepthConfig {
     pub mode: DepthMode,
     pub fps: Fps,
     /// Sent to the color MCU before starting (libk4a does this in `k4a_device_start_cameras`).
+    /// Ignored if the color camera is already running: the MCU refuses changes then,
+    /// and the sync settings given to `start_color` apply instead.
     pub sync: SyncConfig,
     /// How many undelivered frames to buffer before dropping new ones.
     pub queue_depth: usize,
@@ -42,6 +45,8 @@ pub struct Device {
     serial: String,
     firmware: FirmwareVersions,
     calibration_json: Vec<u8>,
+    /// Set while a color stream is running (see `start_color`).
+    pub(crate) color_active: AtomicBool,
     // Keep the device handles alive for as long as the claimed interfaces.
     _depth_dev: nusb::Device,
     _color_dev: Option<nusb::Device>,
@@ -92,6 +97,7 @@ impl Device {
             serial,
             firmware,
             calibration_json,
+            color_active: AtomicBool::new(false),
             _depth_dev: depth_dev,
             _color_dev: color_dev,
         })
@@ -127,27 +133,36 @@ impl Device {
         self.color.as_ref()
     }
 
+    /// Send the multi-device sync settings to the color MCU (`SET_SYS_CFG`).
+    pub(crate) fn apply_sync_config(&self, sync: &SyncConfig) -> Result<()> {
+        let Some(c) = &self.color else { return Ok(()) };
+        // If the previous session was killed while streaming (e.g. Ctrl-C), the
+        // color MCU rejects the first SET_SYS_CFG with status 1; a retry ~50 ms
+        // later succeeds (measured: always on the 2nd attempt). Clean exits
+        // never hit this, so the retry costs nothing in the normal case.
+        let mut attempt = 1;
+        loop {
+            match c.set_sync_config(sync) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < 3 => {
+                    log::debug!("sync config attempt {attempt} failed ({e}); retrying");
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// Start streaming raw depth captures. Follows `depth_start`: set mode → read
     /// the depth-engine calibration blob → set fps → start.
     pub fn start_depth_raw(&self, config: DepthConfig) -> Result<RawDepthStream<'_>> {
         config.validate()?;
-        if let Some(c) = &self.color {
-            // If the previous session was killed while streaming (e.g. Ctrl-C), the
-            // color MCU rejects the first SET_SYS_CFG with status 1; a retry ~50 ms
-            // later succeeds (measured: always on the 2nd attempt). Clean exits
-            // never hit this, so the retry costs nothing in the normal case.
-            let mut attempt = 1;
-            loop {
-                match c.set_sync_config(&config.sync) {
-                    Ok(()) => break,
-                    Err(e) if attempt < 3 => {
-                        log::debug!("sync config attempt {attempt} failed ({e}); retrying");
-                        attempt += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
+        // libk4a sends the sync config once, before starting color and then depth.
+        // With color already running the MCU rejects it, so only send it here when
+        // depth is started on its own.
+        if !self.color_active.load(Ordering::Acquire) {
+            self.apply_sync_config(&config.sync)?;
         }
         let sensor_mode = config.mode.sensor_mode();
         self.depth.set_mode(sensor_mode)?;

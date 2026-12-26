@@ -28,7 +28,20 @@ default = ["usb"]
 usb = ["dep:nusb", "dep:log"]
 ## The `k4a-viewer` binary: a small live window showing depth and IR.
 ## Off by default; install with `cargo install k4a --features viewer`.
-viewer = ["usb", "dep:minifb"]
+viewer = ["usb", "color", "dep:minifb"]
+## Color camera capture (`Device::start_color`). Implemented on macOS via
+## AVFoundation; on other platforms `start_color` returns an error for now.
+color = [
+    "usb",
+    "dep:objc2",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:objc2-foundation",
+    "dep:objc2-core-foundation",
+    "dep:objc2-av-foundation",
+    "dep:objc2-core-media",
+    "dep:objc2-core-video",
+]
 
 [dependencies]
 nusb = { workspace = true, optional = true }
@@ -40,6 +53,17 @@ rayon.workspace = true
 # X11 only (loaded at runtime, no -dev packages needed); Wayland desktops run it via XWayland.
 minifb = { version = "0.29", optional = true, default-features = false, features = ["x11"] }
 
+# Color capture on macOS (feature `color`): Apple's AVFoundation via the objc2 bindings.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+dispatch2 = { version = "0.3", optional = true, default-features = false, features = ["std", "objc2"] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSValue"] }
+objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "CFString"] }
+objc2-av-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-media", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureVideoDataOutput", "AVMediaFormat"] }
+objc2-core-media = { version = "0.3", optional = true, default-features = false, features = ["std", "objc2-core-video", "CMBase", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime"] }
+objc2-core-video = { version = "0.3", optional = true, default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+
 [dev-dependencies]
 env_logger.workspace = true
 k4a-depth-ref = { path = "dev/k4a-depth-ref" }
@@ -48,6 +72,10 @@ k4a-depth-ref = { path = "dev/k4a-depth-ref" }
 name = "k4a-viewer"
 path = "src/bin/k4a-viewer.rs"
 required-features = ["viewer"]
+
+[[example]]
+name = "color"
+required-features = ["color"]
 
 [[example]]
 name = "info"
@@ -96,5 +124,5 @@ rayon = "1.11"
 env_logger = "0.11"
 
 [package.metadata.docs.rs]
-features = ["usb"]
+features = ["usb", "color"]
 rustdoc-args = ["--cfg", "docsrs"]

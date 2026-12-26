@@ -30,6 +30,7 @@
 //!
 //! * [`proto`]: wire protocol types and parsing, no I/O.
 //! * [`calib`]: factory calibration JSON.
+//! * [`color`]: color camera resolutions and frames; live capture with feature `color`.
 //! * `usb`: USB transport over `nusb` (feature `usb`, on by default).
 //! * [`depth`]: the depth engine: raw ToF captures to depth + IR.
 //! * [`transform`]: mode-specific intrinsics, project/unproject, point clouds.
@@ -39,11 +40,16 @@
 //! * `usb` (default): device access. Disable it with `default-features = false`
 //!   to use only the depth engine, calibration and transforms, e.g. to decode
 //!   frames recorded elsewhere, without pulling in a USB stack.
+//! * `color` (off): color camera capture via `Device::start_color` (macOS for now).
+//! * `viewer` (off): builds the `k4a-viewer` binary.
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied everywhere except the macOS color backend (`color::macos`),
+// which has to call Apple's camera frameworks.
+#![deny(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod calib;
+pub mod color;
 pub mod depth;
 pub mod proto;
 pub mod transform;
@@ -67,6 +73,9 @@ pub use streams::{DepthCapture, DepthStream, ImuStream, RawDepthFrame, RawDepthS
 pub use usb::KinectUsbInfo;
 
 pub use calib::{Calibration, CameraCalibration, DistortionModel, ImuCalibration};
+#[cfg(feature = "color")]
+pub use color::ColorStream;
+pub use color::{ColorConfig, ColorFrame, ColorResolution};
 pub use depth::{DepthEngine, DepthOptions};
 pub use proto::color::{JackState, SyncConfig, WiredSyncMode};
 pub use proto::depth::SensorMode;
