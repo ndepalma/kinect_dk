@@ -1,0 +1,12 @@
+[package]
+name = "k4a-transform-ref"
+description = "Test-only FFI to libk4a's vendored CPU transformation code (third_party/Azure-Kinect-Sensor-SDK)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[build-dependencies]
+cc = "1.2"

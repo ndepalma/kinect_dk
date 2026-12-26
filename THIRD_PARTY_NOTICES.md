@@ -15,8 +15,15 @@ Ported (rewritten in Rust):
   (`k4a::proto`, `k4a::usb`);
 - factory calibration parsing (`k4a::calib`), including the test fixture
   `tests/fixtures/TestCalibration.json`, copied unmodified;
-- mode-specific intrinsics, projection, unprojection and point clouds (`k4a::transform`);
+- mode-specific intrinsics, projection, unprojection, point clouds and depth↔color
+  point conversions (`k4a::transform`);
 - the depth-engine plugin ABI layout (`dev/k4a-depth-msft`, not published).
+
+Vendored (test-only): `third_party/Azure-Kinect-Sensor-SDK/` holds the SDK's CPU
+transformation code and the headers it needs, unmodified, at commit
+`5f79890933e1c81e325633152b2f2799df825b8b`. `dev/k4a-transform-ref` compiles it for
+differential tests only; it is not linked into the `k4a` crate and is not part of the
+published package.
 
 ```
 Copyright (c) Microsoft Corporation. All rights reserved.

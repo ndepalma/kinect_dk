@@ -381,6 +381,7 @@ dependencies = [
  "dispatch2",
  "env_logger",
  "k4a-depth-ref",
+ "k4a-transform-ref",
  "log",
  "minifb",
  "nusb",
@@ -407,6 +408,13 @@ dependencies = [
 
 [[package]]
 name = "k4a-depth-ref"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "k4a-transform-ref"
 version = "0.1.0"
 dependencies = [
  "cc",

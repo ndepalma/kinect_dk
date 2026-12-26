@@ -1,6 +1,10 @@
 //! Camera geometry for the Azure Kinect: a port of libk4a's
-//! `src/transformation/{mode_specific_calibration,intrinsic_transformation}.c`
-//! and the depth → point cloud path in `rgbz.c` / `transformation.c` (MIT).
+//! `src/transformation/{mode_specific_calibration,intrinsic_transformation,extrinsic_transformation}.c`,
+//! the point conversions in `transformation.c`, and the depth → point cloud
+//! path in `rgbz.c` (MIT).
+//!
+//! [`Transformation`] ties a depth mode and a color resolution together and
+//! converts points between the two cameras.
 //!
 //! The factory calibration JSON stores *normalised* intrinsics for the full
 //! sensor (1024×1024 for depth): principal point and focal length divided by
@@ -12,11 +16,13 @@
 //! Arithmetic is `f32` in the same order as the C code, so results should
 //! match libk4a closely (Rust does not fuse multiply-adds).
 
-use crate::calib::{CameraCalibration, DistortionModel};
+use crate::calib::{Calibration, CameraCalibration, DistortionModel, Extrinsics};
+use crate::color::ColorResolution;
 use crate::proto::DepthMode;
 use rayon::prelude::*;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
+#[non_exhaustive]
 pub enum TransformError {
     #[error("unsupported lens model {0:?} (need Brown-Conrady or Rational 6KT with ≥ 14 parameters)")]
     UnsupportedModel(DistortionModel),
@@ -26,6 +32,8 @@ pub enum TransformError {
     BadFocalLength(f32, f32),
     #[error("depth image has {got} pixels, the table expects {expected}")]
     SizeMismatch { got: usize, expected: usize },
+    #[error("color calibration is {0}x{1}, expected a 4:3 or 16:9 sensor")]
+    UnexpectedColorAspect(u32, u32),
 }
 
 pub type Result<T, E = TransformError> = std::result::Result<T, E>;
@@ -53,18 +61,40 @@ fn depth_mode_info(mode: DepthMode) -> ModeInfo {
     }
 }
 
-/// `transformation_get_mode_specific_camera_calibration` with
-/// `pixelized_zero_centered_output = true`.
-fn mode_specific(raw: &CameraCalibration, m: ModeInfo) -> CameraCalibration {
+fn color_resolution_info(resolution: ColorResolution) -> ModeInfo {
+    // Every mode is a centred crop of the 4:3 sensor, scaled to the output width.
+    let (w, h, crop_y) = match resolution {
+        ColorResolution::R720p => (1280, 960, 120),
+        ColorResolution::R1080p => (1920, 1440, 180),
+        ColorResolution::R1440p => (2560, 1920, 240),
+        ColorResolution::R1536p => (2048, 1536, 0),
+        ColorResolution::R2160p => (3840, 2880, 360),
+        ColorResolution::R3072p => (4096, 3072, 0),
+    };
+    ModeInfo { binned: [w, h], crop_offset: [0, crop_y], output: [w, h - 2 * crop_y as u32] }
+}
+
+/// `transformation_get_mode_specific_camera_calibration`. With `pixelized` the
+/// result is in pixels with (0,0) at the centre of the top-left pixel (OpenCV);
+/// without, it stays normalised and 0-cornered like the factory calibration.
+fn mode_specific(raw: &CameraCalibration, m: ModeInfo, pixelized: bool) -> CameraCalibration {
     let mut c = raw.clone();
     let p = &mut c.intrinsics;
     let cx = p.cx * m.binned[0] as f32 - m.crop_offset[0] as f32;
     let cy = p.cy * m.binned[1] as f32 - m.crop_offset[1] as f32;
-    p.fx *= m.binned[0] as f32;
-    p.fy *= m.binned[1] as f32;
-    // 0-cornered → 0-centred (OpenCV convention).
-    p.cx = cx - 0.5;
-    p.cy = cy - 0.5;
+    let fx = p.fx * m.binned[0] as f32;
+    let fy = p.fy * m.binned[1] as f32;
+    if pixelized {
+        p.cx = cx - 0.5;
+        p.cy = cy - 0.5;
+        p.fx = fx;
+        p.fy = fy;
+    } else {
+        p.cx = cx / m.output[0] as f32;
+        p.cy = cy / m.output[1] as f32;
+        p.fx = fx / m.output[0] as f32;
+        p.fy = fy / m.output[1] as f32;
+    }
     c.width = m.output[0];
     c.height = m.output[1];
     c
@@ -76,7 +106,25 @@ pub fn depth_mode_calibration(raw: &CameraCalibration, mode: DepthMode) -> Resul
     if (raw.width, raw.height) != (1024, 1024) {
         return Err(TransformError::UnexpectedRawResolution(raw.width, raw.height));
     }
-    Ok(mode_specific(raw, depth_mode_info(mode)))
+    Ok(mode_specific(raw, depth_mode_info(mode), true))
+}
+
+/// Pixel-unit color-camera intrinsics for `resolution`, from the raw factory
+/// calibration (`Calibration::color`)
+/// (`transformation_get_mode_specific_color_camera_calibration`).
+///
+/// Current devices are calibrated on the full 4:3 sensor; early ones were
+/// calibrated in 16:9, which is converted to 4:3 first, as libk4a does.
+pub fn color_resolution_calibration(raw: &CameraCalibration, resolution: ColorResolution) -> Result<CameraCalibration> {
+    let sensor = if raw.width * 9 / 16 == raw.height {
+        let legacy = ModeInfo { binned: [4096, 2304], crop_offset: [0, -384], output: [4096, 3072] };
+        mode_specific(raw, legacy, false)
+    } else if raw.width * 3 / 4 == raw.height {
+        raw.clone()
+    } else {
+        return Err(TransformError::UnexpectedColorAspect(raw.width, raw.height));
+    };
+    Ok(mode_specific(&sensor, color_resolution_info(resolution), true))
 }
 
 fn check_model(cam: &CameraCalibration) -> Result<()> {
@@ -294,6 +342,154 @@ impl XyTable {
     }
 }
 
+fn dot3(a: &[f32], b: &[f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Rigid-transform algebra, in the same `f32` operation order as libk4a's
+/// `extrinsic_transformation.c` / `math.c`.
+impl Extrinsics {
+    pub const IDENTITY: Self = Self { rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.], translation_mm: [0.0; 3] };
+
+    /// The reverse transform.
+    pub fn inverse(&self) -> Self {
+        let r = &self.rotation;
+        let rotation = [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]];
+        let t = &self.translation_mm;
+        let translation_mm = [-dot3(&rotation[0..3], t), -dot3(&rotation[3..6], t), -dot3(&rotation[6..9], t)];
+        Self { rotation, translation_mm }
+    }
+
+    /// `self ∘ first`: apply `first`, then `self`.
+    pub fn after(&self, first: &Self) -> Self {
+        let (a, b) = (&self.rotation, &first.rotation);
+        let rt = [
+            dot3(&a[0..3], &first.translation_mm),
+            dot3(&a[3..6], &first.translation_mm),
+            dot3(&a[6..9], &first.translation_mm),
+        ];
+        let t = &self.translation_mm;
+        let mut rotation = [0.0f32; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                // math_mult_AB_3x3x3: row i of A times B, accumulated row by row of B.
+                rotation[i * 3 + j] = b[j] * a[i * 3] + b[3 + j] * a[i * 3 + 1] + b[6 + j] * a[i * 3 + 2];
+            }
+        }
+        Self { rotation, translation_mm: [rt[0] + t[0], rt[1] + t[1], rt[2] + t[2]] }
+    }
+
+    /// Transform a point (mm).
+    pub fn apply(&self, p: [f32; 3]) -> [f32; 3] {
+        let (r, t) = (&self.rotation, &self.translation_mm);
+        [
+            r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + t[0],
+            r[3] * p[0] + r[4] * p[1] + r[5] * p[2] + t[1],
+            r[6] * p[0] + r[7] * p[1] + r[8] * p[2] + t[2],
+        ]
+    }
+}
+
+/// Which camera a point or pixel is expressed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Camera {
+    Depth,
+    Color,
+}
+
+/// Geometry for one depth mode + color resolution pair: libk4a's
+/// `k4a_calibration_t` as returned by `k4a_device_get_calibration`, and the
+/// `k4a_calibration_*_to_*` conversions on it.
+///
+/// 3D points are in millimetres in the named camera's frame; 2D points are
+/// pixels in that camera's image ((0,0) = centre of the top-left pixel).
+/// Conversions return `None` where libk4a reports `valid = 0`: behind the
+/// camera, outside the lens model, or zero depth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transformation {
+    depth_mode: DepthMode,
+    color_resolution: ColorResolution,
+    depth: CameraCalibration,
+    color: CameraCalibration,
+    depth_to_color: Extrinsics,
+    color_to_depth: Extrinsics,
+}
+
+impl Transformation {
+    /// From the device's factory calibration (`Device::calibration`).
+    pub fn new(calibration: &Calibration, depth_mode: DepthMode, color_resolution: ColorResolution) -> Result<Self> {
+        let depth = depth_mode_calibration(&calibration.depth, depth_mode)?;
+        let color = color_resolution_calibration(&calibration.color, color_resolution)?;
+        check_model(&depth)?;
+        check_model(&color)?;
+        // Each camera's extrinsics map the shared reference frame into that camera
+        // (`transformation_get_extrinsic_transformation`).
+        let depth_to_color = color.extrinsics.after(&depth.extrinsics.inverse());
+        let color_to_depth = depth.extrinsics.after(&color.extrinsics.inverse());
+        Ok(Self { depth_mode, color_resolution, depth, color, depth_to_color, color_to_depth })
+    }
+
+    pub fn depth_mode(&self) -> DepthMode {
+        self.depth_mode
+    }
+
+    pub fn color_resolution(&self) -> ColorResolution {
+        self.color_resolution
+    }
+
+    /// Mode-specific intrinsics (pixels) and image size of `camera`.
+    pub fn camera(&self, camera: Camera) -> &CameraCalibration {
+        match camera {
+            Camera::Depth => &self.depth,
+            Camera::Color => &self.color,
+        }
+    }
+
+    /// The rigid transform taking points in `from` into `to`.
+    pub fn extrinsics(&self, from: Camera, to: Camera) -> Extrinsics {
+        match (from, to) {
+            (Camera::Depth, Camera::Color) => self.depth_to_color,
+            (Camera::Color, Camera::Depth) => self.color_to_depth,
+            _ => Extrinsics::IDENTITY,
+        }
+    }
+
+    /// `k4a_calibration_3d_to_3d`.
+    pub fn point_3d_to_3d(&self, point_mm: [f32; 3], from: Camera, to: Camera) -> [f32; 3] {
+        if from == to { point_mm } else { self.extrinsics(from, to).apply(point_mm) }
+    }
+
+    /// `k4a_calibration_2d_to_3d`: a pixel in `from` at `depth_mm` along its
+    /// optical axis, as a 3D point in `to`.
+    pub fn point_2d_to_3d(&self, pixel: [f32; 2], depth_mm: f32, from: Camera, to: Camera) -> Option<[f32; 3]> {
+        if depth_mm == 0.0 {
+            return None;
+        }
+        let xy = unproject_unchecked(self.camera(from), pixel)?;
+        let p = [xy[0] * depth_mm, xy[1] * depth_mm, depth_mm];
+        Some(self.point_3d_to_3d(p, from, to))
+    }
+
+    /// `k4a_calibration_3d_to_2d`: a 3D point in `from`, projected into `to`'s image.
+    pub fn point_3d_to_2d(&self, point_mm: [f32; 3], from: Camera, to: Camera) -> Option<[f32; 2]> {
+        let p = self.point_3d_to_3d(point_mm, from, to);
+        if p[2] <= 0.0 {
+            return None;
+        }
+        project_internal(self.camera(to), [p[0] / p[2], p[1] / p[2]]).map(|pr| pr.uv)
+    }
+
+    /// `k4a_calibration_2d_to_2d`: where a pixel in `from`, seen at `depth_mm`,
+    /// lands in `to`'s image.
+    pub fn point_2d_to_2d(&self, pixel: [f32; 2], depth_mm: f32, from: Camera, to: Camera) -> Option<[f32; 2]> {
+        if from == to {
+            return Some(pixel);
+        }
+        let p = self.point_2d_to_3d(pixel, depth_mm, from, to)?;
+        self.point_3d_to_2d(p, to, to)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +558,28 @@ mod tests {
             assert!(valid > 0.75, "{mode:?}: only {:.1}% valid", valid * 100.0);
             assert!(checked > 100);
         }
+    }
+
+    #[test]
+    fn color_modes_have_their_output_size_and_round_trip() {
+        let cal = Calibration::from_json(include_bytes!("../tests/fixtures/TestCalibration.json")).unwrap();
+        for res in ColorResolution::ALL {
+            let t = Transformation::new(&cal, DepthMode::NfovUnbinned, res).unwrap();
+            let c = t.camera(Camera::Color);
+            assert_eq!((c.width, c.height), res.size(), "{res:?}");
+            // Depth pixel at 1.5 m → color pixel → back to depth at the color-frame depth.
+            let px = [320.0, 288.0];
+            let p = t.point_2d_to_3d(px, 1500.0, Camera::Depth, Camera::Color).unwrap();
+            let uv = t.point_3d_to_2d(p, Camera::Color, Camera::Color).unwrap();
+            let back = t.point_2d_to_2d(uv, p[2], Camera::Color, Camera::Depth).unwrap();
+            assert!((back[0] - px[0]).abs() < 0.01 && (back[1] - px[1]).abs() < 0.01, "{res:?}: {back:?}");
+        }
+        let e = Transformation::new(&cal, DepthMode::WfovBinned, ColorResolution::R720p).unwrap();
+        let id = e.extrinsics(Camera::Depth, Camera::Color).after(&e.extrinsics(Camera::Color, Camera::Depth));
+        for (a, b) in id.rotation.iter().zip(Extrinsics::IDENTITY.rotation) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        assert!(id.translation_mm.iter().all(|t| t.abs() < 1e-3), "{id:?}");
     }
 
     #[test]

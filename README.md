@@ -25,9 +25,10 @@ To see it working with your camera, install the [live viewer](#live-viewer):
 | Raw depth capture, all 5 modes, 5/15/30 fps | `k4a::usb`, `k4a` | ✅ tested on hardware, no dropped frames |
 | Depth engine: raw → depth (mm) + IR | `k4a::depth` | ✅ IR identical to Microsoft's engine; depth within Microsoft's own frame-to-frame noise ([accuracy](#accuracy-vs-microsofts-depth-engine)) |
 | Camera model, unprojection, point clouds | `k4a::transform` | ✅ port of libk4a's transformation code |
+| Depth↔color point conversions (all depth modes × color resolutions) | `k4a::transform::Transformation` | ✅ bit-identical to libk4a ([verification](#verification)) |
 | Live depth + IR + color viewer | `k4a-viewer` binary (feature `viewer`) | ✅ tested on hardware (macOS) |
 | Color camera: all 6 resolutions (720p to 4096×3072), 5/15/30 fps | `k4a::color` (feature `color`) | ✅ macOS (AVFoundation), tested on hardware; other platforms not yet. Running alongside depth fails on ASMedia USB controllers ([details](#requirements)) |
-| Depth↔color registration, capture sync | | not yet |
+| Depth↔color image registration, capture sync | | not yet |
 | GPU depth backend, MKV recording | | not yet |
 
 ### Platforms
@@ -213,15 +214,16 @@ depth and IMU streams); the layers underneath are public modules:
 | `k4a::color` | Color resolutions and frames; capture via AVFoundation on macOS (feature `color`, the only module with `unsafe`) |
 | `k4a::usb` | USB transport over `nusb`: commands, bulk streaming, the two microcontrollers (feature `usb`) |
 | `k4a::depth` | Depth engine: unpacking, calibration, filtering, phase unwrapping, lens model |
-| `k4a::transform` | Mode-specific intrinsics, project/unproject, point clouds |
+| `k4a::transform` | Mode-specific intrinsics, project/unproject, point clouds, depth↔color conversions |
 
 The viewer is `src/bin/k4a-viewer.rs`.
 
-Two helper crates under `dev/` are part of the workspace but never published:
+Three helper crates under `dev/` are part of the workspace but never published:
 
 | Crate | Purpose |
 |---|---|
 | `dev/k4a-depth-ref` | Test-only: builds the vendored C reference for differential tests |
+| `dev/k4a-transform-ref` | Test-only: builds libk4a's vendored CPU transformation code for differential tests |
 | `dev/k4a-depth-msft` | Comparison-only: loads Microsoft's proprietary depth engine |
 
 ## Verification
@@ -252,6 +254,16 @@ cargo run --release -p k4a-depth-msft --example compare -- dumps/nfov nfov /path
 ```
 
 Microsoft's engine is not included and is under Microsoft's own license.
+
+`k4a::transform` is checked the same way against libk4a's own CPU transformation code
+(vendored in `third_party/Azure-Kinect-Sensor-SDK`): mode-specific intrinsics,
+depth↔color extrinsics and every point conversion must be bit-identical, for every depth
+mode and color resolution. To include your own device's calibration:
+
+```sh
+cargo run --example info -- --save-calibration my_calibration.json
+K4A_CALIBRATION_JSON=my_calibration.json cargo test --test diff_transform
+```
 
 ## Contributing
 

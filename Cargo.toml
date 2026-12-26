@@ -67,6 +67,7 @@ objc2-core-video = { version = "0.3", optional = true, default-features = false,
 [dev-dependencies]
 env_logger.workspace = true
 k4a-depth-ref = { path = "dev/k4a-depth-ref" }
+k4a-transform-ref = { path = "dev/k4a-transform-ref" }
 
 [[bin]]
 name = "k4a-viewer"
@@ -103,7 +104,7 @@ required-features = ["usb"]
 
 [workspace]
 resolver = "3"
-members = [".", "dev/k4a-depth-ref", "dev/k4a-depth-msft"]
+members = [".", "dev/k4a-depth-ref", "dev/k4a-depth-msft", "dev/k4a-transform-ref"]
 
 [workspace.package]
 version = "0.1.0"

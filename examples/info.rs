@@ -1,12 +1,21 @@
 //! List attached Kinects and print identity, firmware and calibration.
 //!
-//! `cargo run --example info [-- --json]`   (`--json` dumps the raw calibration JSON)
+//! `cargo run --example info [-- --json] [-- --save-calibration FILE]`
+//!
+//! `--json` prints the raw calibration JSON; `--save-calibration FILE` writes the
+//! first device's calibration JSON to FILE (e.g. for `K4A_CALIBRATION_JSON`).
 
 use k4a::Device;
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-    let dump_json = std::env::args().any(|a| a == "--json");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dump_json = args.iter().any(|a| a == "--json");
+    let save_to = args
+        .iter()
+        .position(|a| a == "--save-calibration")
+        .map(|i| args.get(i + 1).cloned().ok_or("--save-calibration needs a file name"));
+    let save_to = save_to.transpose()?;
 
     let list = Device::list()?;
     println!("{} Azure Kinect(s) found", list.len());
@@ -46,6 +55,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("  calibration JSON {} bytes", dev.calibration_json().len());
         if dump_json {
             println!("{}", String::from_utf8_lossy(dev.calibration_json()));
+        }
+        if let (0, Some(path)) = (i, &save_to) {
+            std::fs::write(path, dev.calibration_json())?;
+            println!("  saved calibration JSON to {path}");
         }
     }
     Ok(())
