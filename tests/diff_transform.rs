@@ -243,3 +243,54 @@ fn point_conversions_match() {
     }
     assert!(counts[0] > 1000 && counts[1] > 100, "valid/invalid 2d→2d: {counts:?}");
 }
+
+/// A plausible depth image: a tilted plane with a box in front, speckle noise
+/// and dropouts, so neighbouring pixels map to nearby but distinct color pixels.
+fn synthetic_depth(r: &mut Rng, w: usize, h: usize) -> Vec<u16> {
+    let (base, tilt) = (r.f(800.0, 3000.0), r.f(-1.5, 1.5));
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            if r.next().is_multiple_of(20) {
+                return 0;
+            }
+            let in_box = (x - w as f32 / 2.0).abs() < w as f32 / 6.0 && (y - h as f32 / 2.0).abs() < h as f32 / 6.0;
+            let d = if in_box { base * 0.6 } else { base + tilt * (x - y) };
+            (d + r.f(-4.0, 4.0)).max(0.0) as u16
+        })
+        .collect()
+}
+
+/// (depth mode, color resolution) pairs: every mode at one resolution, and
+/// every resolution at one mode, which covers all code paths without 30 full runs.
+fn image_cases() -> Vec<(DepthMode, ColorResolution)> {
+    let mut v: Vec<_> = DepthMode::ALL.iter().map(|&m| (m, ColorResolution::R720p)).collect();
+    v.extend(ColorResolution::ALL.iter().skip(1).map(|&r| (DepthMode::NfovUnbinned, r)));
+    v
+}
+
+#[test]
+fn color_image_to_depth_camera_matches() {
+    let mut r = Rng(0xc010);
+    for (name, cal) in calibrations() {
+        for (mode, res) in image_cases() {
+            let ours = Transformation::new(&cal, mode, res).unwrap();
+            let theirs = c::RefTransformation::new(&c_calibration(&cal, mode, res)).unwrap();
+            let d = ours.camera(Camera::Depth);
+            let col = ours.camera(Camera::Color);
+            let depth = synthetic_depth(&mut r, d.width as usize, d.height as usize);
+            let mut bgra = vec![0u8; (col.width * col.height * 4) as usize];
+            r.fill(&mut bgra);
+            // A patch of true black, which must come back as (1,0,0,0).
+            bgra[..col.width as usize * 4 * 8].fill(0);
+
+            let a = ours.color_image_to_depth_camera(&depth, &bgra).unwrap();
+            let b = theirs.color_image_to_depth_camera(&depth, &bgra).unwrap();
+            let what = format!("{name}, {mode:?}, {res:?}");
+            let differ = a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+            assert_eq!(differ, 0, "{what}: {differ} of {} pixels differ", a.len() / 4);
+            let filled = a.chunks(4).filter(|p| p != &[0, 0, 0, 0]).count();
+            assert!(filled > a.len() / 4 / 4, "{what}: only {filled} pixels got a color");
+        }
+    }
+}

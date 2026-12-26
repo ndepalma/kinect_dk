@@ -79,6 +79,10 @@ name = "color"
 required-features = ["color"]
 
 [[example]]
+name = "registration"
+required-features = ["color"]
+
+[[example]]
 name = "info"
 required-features = ["usb"]
 

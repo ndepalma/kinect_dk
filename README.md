@@ -28,7 +28,8 @@ To see it working with your camera, install the [live viewer](#live-viewer):
 | Depth↔color point conversions (all depth modes × color resolutions) | `k4a::transform::Transformation` | ✅ bit-identical to libk4a ([verification](#verification)) |
 | Live depth + IR + color viewer | `k4a-viewer` binary (feature `viewer`) | ✅ tested on hardware (macOS) |
 | Color camera: all 6 resolutions (720p to 4096×3072), 5/15/30 fps | `k4a::color` (feature `color`) | ✅ macOS (AVFoundation), tested on hardware; other platforms not yet. Running alongside depth fails on ASMedia USB controllers ([details](#requirements)) |
-| Depth↔color image registration, capture sync | | not yet |
+| Color image → depth camera (each depth pixel gets its color) | `Transformation::color_image_to_depth_camera` | ✅ bit-identical to libk4a; tested on hardware |
+| Depth image → color camera, capture sync | | not yet |
 | GPU depth backend, MKV recording | | not yet |
 
 ### Platforms
@@ -154,6 +155,7 @@ cargo run --release --example pointcloud -- --live nfov           # one frame �
 cargo run --release --example raw_dump -- nfov 30 30 dumps/nfov   # raw frames + calibration
 cargo run --release --example descriptors                         # USB speed and interfaces
 cargo run --release --features color --example color -- 1080p 30 60 frame.bmp  # color → BMP
+cargo run --release --features color --example registration -- nfov 720p out/  # color mapped onto depth → BMP
 ```
 
 Without a device, from a `raw_dump` folder:

@@ -20,6 +20,7 @@ use crate::calib::{Calibration, CameraCalibration, DistortionModel, Extrinsics};
 use crate::color::ColorResolution;
 use crate::proto::DepthMode;
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 #[non_exhaustive]
@@ -405,7 +406,10 @@ pub enum Camera {
 /// pixels in that camera's image ((0,0) = centre of the top-left pixel).
 /// Conversions return `None` where libk4a reports `valid = 0`: behind the
 /// camera, outside the lens model, or zero depth.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The image conversions ([`Transformation::color_image_to_depth_camera`])
+/// need a per-pixel ray table for the depth mode, built on first use.
+#[derive(Debug, Clone)]
 pub struct Transformation {
     depth_mode: DepthMode,
     color_resolution: ColorResolution,
@@ -413,6 +417,7 @@ pub struct Transformation {
     color: CameraCalibration,
     depth_to_color: Extrinsics,
     color_to_depth: Extrinsics,
+    depth_xy: OnceLock<XyTable>,
 }
 
 impl Transformation {
@@ -426,7 +431,84 @@ impl Transformation {
         // (`transformation_get_extrinsic_transformation`).
         let depth_to_color = color.extrinsics.after(&depth.extrinsics.inverse());
         let color_to_depth = depth.extrinsics.after(&color.extrinsics.inverse());
-        Ok(Self { depth_mode, color_resolution, depth, color, depth_to_color, color_to_depth })
+        Ok(Self {
+            depth_mode,
+            color_resolution,
+            depth,
+            color,
+            depth_to_color,
+            color_to_depth,
+            depth_xy: OnceLock::new(),
+        })
+    }
+
+    /// Per-pixel rays of the depth camera (libk4a's depth `xy_tables`).
+    pub fn depth_xy_table(&self) -> &XyTable {
+        // `new` validated the lens model, so building the table cannot fail.
+        self.depth_xy.get_or_init(|| XyTable::new(&self.depth).expect("lens model checked in Transformation::new"))
+    }
+
+    /// Where depth pixel `index` with depth `depth_mm` lands in the color image,
+    /// and its depth in the color camera's frame
+    /// (`transformation_compute_correspondence`).
+    fn correspondence(&self, xy: &XyTable, index: usize, depth_mm: u16) -> Option<([f32; 2], f32)> {
+        let x = xy.x[index];
+        if depth_mm == 0 || x.is_nan() {
+            return None;
+        }
+        let z = depth_mm as f32;
+        let p = self.depth_to_color.apply([x * z, xy.y[index] * z, z]);
+        if p[2] <= 0.0 {
+            return None;
+        }
+        let uv = project_internal(&self.color, [p[0] / p[2], p[1] / p[2]])?.uv;
+        Some((uv, p[2]))
+    }
+
+    fn check_len(got: usize, expected: usize) -> Result<()> {
+        if got != expected {
+            return Err(TransformError::SizeMismatch { got, expected });
+        }
+        Ok(())
+    }
+
+    /// The color image resampled into the depth camera's geometry
+    /// (`k4a_transformation_color_image_to_depth_camera`): for each depth pixel,
+    /// the color it sees, so the result lines up pixel for pixel with
+    /// `depth_mm`.
+    ///
+    /// `depth_mm` is a depth image for this transformation's depth mode;
+    /// `color_bgra` a tightly packed BGRA image at its color resolution (as in
+    /// `ColorFrame::data`). Returns BGRA in the depth geometry. Pixels with no
+    /// depth, or that fall outside the color image, are `[0, 0, 0, 0]`; a real
+    /// black pixel is returned as `[1, 0, 0, 0]` so the two stay distinct.
+    pub fn color_image_to_depth_camera(&self, depth_mm: &[u16], color_bgra: &[u8]) -> Result<Vec<u8>> {
+        let xy = self.depth_xy_table();
+        Self::check_len(depth_mm.len(), xy.x.len())?;
+        let (cw, ch) = (self.color.width as usize, self.color.height as usize);
+        Self::check_len(color_bgra.len(), cw * ch * 4)?;
+        let stride = cw * 4;
+        let mut out = vec![0u8; depth_mm.len() * 4];
+        out.par_chunks_mut(4).zip(depth_mm.par_iter()).enumerate().for_each(|(i, (px, &d))| {
+            let Some((uv, _)) = self.correspondence(xy, i, d) else { return };
+            let (u0, v0) = (uv[0].floor() as i32, uv[1].floor() as i32);
+            if u0 < 0 || v0 < 0 || u0 + 1 >= cw as i32 || v0 + 1 >= ch as i32 {
+                return;
+            }
+            // transformation_bilinear_interpolation, per channel.
+            let (fx, fy) = (uv[0] - u0 as f32, uv[1] - v0 as f32);
+            let top = v0 as usize * stride + 4 * u0 as usize;
+            for (c, out) in px.iter_mut().enumerate() {
+                let at = |i: usize| color_bgra[i + c] as f32;
+                let x0 = (1.0 - fx) * at(top) + fx * at(top + 4);
+                let x1 = (1.0 - fx) * at(top + stride) + fx * at(top + stride + 4);
+                *out = ((1.0 - fy) * x0 + fy * x1 + 0.5) as u8;
+            }
+            if px == [0, 0, 0, 0] {
+                px[0] = 1;
+            }
+        });
+        Ok(out)
     }
 
     pub fn depth_mode(&self) -> DepthMode {
