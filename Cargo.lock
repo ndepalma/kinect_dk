@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "k4a"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "k4a-depth-msft"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "k4a",
  "libloading",
@@ -408,14 +408,14 @@ dependencies = [
 
 [[package]]
 name = "k4a-depth-ref"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "k4a-transform-ref"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]

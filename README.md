@@ -30,7 +30,7 @@ To see it working with your camera, install the [live viewer](#live-viewer):
 | Color camera: all 6 resolutions (720p to 4096×3072), 5/15/30 fps | `k4a::color` (feature `color`) | ✅ macOS (AVFoundation), tested on hardware; other platforms not yet. Running alongside depth fails on ASMedia USB controllers ([details](#requirements)) |
 | Color image → depth camera (each depth pixel gets its color) | `Transformation::color_image_to_depth_camera` | ✅ bit-identical to libk4a; tested on hardware |
 | Depth image → color camera, with IR or other per-pixel data carried along | `Transformation::depth_image_to_color_camera[_custom]` | ✅ bit-identical to libk4a's CPU path; tested on hardware |
-| Capture sync (pairing depth and color frames by time) | | not yet |
+| Capture sync: depth and color frames paired by exposure time | `Device::start` → `Capture` | ✅ macOS; tested on hardware across depth modes, color resolutions and frame rates ([how it works](#capture-sync)) |
 | GPU depth backend, MKV recording | | not yet |
 
 ### Platforms
@@ -78,9 +78,12 @@ k4a-viewer --fade           # start with the depth fade on (see below)
 - **Depth** is coloured over the mode's operating range: red is near, blue is far, black
   means no reading.
 - **Hover** over the depth or IR image to read the depth in metres at that pixel in the
-  title bar, along with the frame rates, decode time and sensor temperature.
+  title bar, along with the frame rates, latency (USB arrival to screen) and sensor
+  temperature.
 - **Color** is shown on macOS; the first run asks for camera permission. Elsewhere the
-  viewer shows depth and IR only.
+  viewer shows depth and IR only. Depth and color come in as
+  [synchronized captures](#capture-sync), so each color image is shown with the depth
+  exposed at the same moment.
 - **F** toggles the **depth fade**: the color image keeps its full brightness up close and
   fades to black with distance (and where there is no depth), like a light that only
   reaches nearby things. It renders the depth from the color camera's viewpoint
@@ -98,7 +101,7 @@ is tested only on macOS. From a checkout, run it with
 
 ```toml
 [dependencies]
-k4a = "0.1"
+k4a = "0.2"
 ```
 
 ### Cargo features
@@ -106,7 +109,7 @@ k4a = "0.1"
 | Feature | Default | Adds |
 |---|---|---|
 | `usb` | on | Device access over USB (via `nusb`): `Device`, depth and IMU streams |
-| `color` | off | Color camera capture, `Device::start_color` (macOS via AVFoundation; other platforms return an error for now); turns on `usb` |
+| `color` | off | Color camera capture: `Device::start_color`, and color in `Device::start` (macOS via AVFoundation; other platforms return an error for now); turns on `usb` |
 | `viewer` | off | The `k4a-viewer` binary (via `minifb`); turns on `color` |
 
 Library users never build the viewer or its dependencies; it only exists for
@@ -116,7 +119,7 @@ defaults and skip the USB stack:
 
 ```toml
 [dependencies]
-k4a = { version = "0.1", default-features = false }
+k4a = { version = "0.2", default-features = false }
 ```
 
 ## Building from source
@@ -151,6 +154,26 @@ fn main() -> Result<(), k4a::Error> {
 }
 ```
 
+### Depth and color together
+
+```rust
+use k4a::{CaptureConfig, ColorResolution, DepthMode, Device, Fps};
+use std::time::Duration;
+
+fn main() -> Result<(), k4a::Error> {
+    let dev = Device::open(0)?;
+    let mut config = CaptureConfig::new(Some(DepthMode::NfovUnbinned), Some(ColorResolution::R720p), Fps::F30);
+    config.synchronized_images_only = true; // only captures with both images
+    let mut stream = dev.start(config)?; // needs the `color` feature
+
+    while let Some(cap) = stream.next(Duration::from_secs(2))? {
+        let (depth, color) = (cap.depth.unwrap(), cap.color.unwrap());
+        println!("depth #{} with color #{}", depth.index, color.index);
+    }
+    Ok(())
+}
+```
+
 ## Examples
 
 With a Kinect connected:
@@ -164,6 +187,8 @@ cargo run --release --example raw_dump -- nfov 30 30 dumps/nfov   # raw frames +
 cargo run --release --example descriptors                         # USB speed and interfaces
 cargo run --release --features color --example color -- 1080p 30 60 frame.bmp  # color → BMP
 cargo run --release --features color --example registration -- nfov 720p out/  # depth ↔ color registration → BMPs
+cargo run --release --features color --example capture -- nfov 1080p 30 10     # synchronized captures, pairing stats
+cargo run --release --features color --example sync_measure -- nfov 1080p 10   # measure color/depth timing (wave a hand)
 ```
 
 Without a device, from a `raw_dump` folder:
@@ -188,10 +213,46 @@ asks for camera permission for the app running your program (Terminal, VS Code, 
 it can be changed later in System Settings > Privacy & Security > Camera.
 
 AVFoundation does not pass on the camera's own per-frame timestamps, so color frames
-carry a host-clock capture time (`ColorFrame::host_time`) rather than a device timestamp.
+carry a host-clock capture time (`ColorFrame::host_time`) rather than a device timestamp;
+[capture sync](#capture-sync) works around that.
 
 Color capture is the crate's only `unsafe` code (calls into Apple's frameworks), confined
 to one module; everything else denies `unsafe`.
+
+### Capture sync
+
+`Device::start` pairs each depth frame with the color frame exposed at the same moment,
+like libk4a's `k4a_device_get_capture`. It first sends the sync config, then starts
+color, then depth, which is libk4a's order. With that order the firmware locks both
+cameras to one frame clock, so every depth frame has exactly one color partner. A
+capture that lost its partner (a dropped frame, or the first frames while the cameras
+start) comes out with one image, or not at all with `synchronized_images_only`. Depth is
+decoded on a background thread, so decoding overlaps with your own processing.
+
+libk4a pairs frames by their device timestamps. On macOS the color frames have none, so
+the pairing works on the host clock instead:
+
+- **Depth** frames carry the device's centre-of-exposure time. Adding the smallest
+  (host arrival − device time) seen over the last 5 s puts it on the host clock.
+- **Color** frames carry AVFoundation's host-clock presentation time.
+
+The gap between the two stays within a millisecond while the color exposure is
+unchanged, and steps by a few milliseconds when auto-exposure changes it. Where it
+sits depends on the configuration. With NFOV depth it ranges from −13 to +44 ms,
+depending on color resolution and frame rate. Other depth modes shift it by their USB
+transfer time, about 5 ms per MB of raw depth frame. Each
+configuration's starting value was measured on hardware
+(`k4a::sync::expected_color_offset_usec`), and from there the pairing follows the gap
+measured on recent pairs. That these pick the right frame was checked at 720p and
+1080p by waving a hand in front of the camera and comparing the motion seen in IR and
+in color: the chosen pairing lines up best, and one frame earlier or later is clearly
+worse.
+
+The starting value only has to be within half a frame period of the real one; that is
+what picks the right frame. On a different Mac or USB controller the gap may differ by
+a few milliseconds. If captures ever pair with a color frame one period early or late,
+set `CaptureConfig::color_offset_usec`. `examples/sync_measure.rs` measures the gap on
+your machine.
 
 ### Linux
 

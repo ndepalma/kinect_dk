@@ -83,6 +83,14 @@ name = "registration"
 required-features = ["color"]
 
 [[example]]
+name = "sync_measure"
+required-features = ["color"]
+
+[[example]]
+name = "capture"
+required-features = ["color"]
+
+[[example]]
 name = "info"
 required-features = ["usb"]
 
@@ -111,14 +119,14 @@ resolver = "3"
 members = [".", "dev/k4a-depth-ref", "dev/k4a-depth-msft", "dev/k4a-transform-ref"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/ndepalma/kinect_dk"
 
 [workspace.dependencies]
-k4a = { path = ".", version = "0.1.0", default-features = false }
+k4a = { path = ".", version = "0.2.0", default-features = false }
 
 nusb = "0.2.9"
 thiserror = "2"

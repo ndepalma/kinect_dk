@@ -18,6 +18,9 @@ impl Capture {
     fn dropped(&self) -> u64 {
         0
     }
+    fn take_receiver(&mut self) -> Option<std::sync::mpsc::Receiver<ColorFrame>> {
+        None
+    }
     fn stop(&mut self) {}
 }
 
@@ -76,6 +79,12 @@ impl ColorStream<'_> {
         frame.index = self.index;
         self.index += 1;
         Ok(Some(frame))
+    }
+
+    /// Hand the frame channel to a capture stream, which numbers and forwards
+    /// frames itself; [`next`](Self::next) then reports the stream as ended.
+    pub(crate) fn take_receiver(&mut self) -> Option<std::sync::mpsc::Receiver<ColorFrame>> {
+        self.capture.take_receiver()
     }
 
     /// Frames the camera produced that were discarded because the consumer

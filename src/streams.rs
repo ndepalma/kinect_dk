@@ -31,7 +31,8 @@ pub struct RawDepthStream<'d> {
     mode: DepthMode,
     blob: Vec<u8>,
     stream: Option<BulkStream>,
-    rx: Receiver<StreamEvent>,
+    /// Taken by [`RawDepthStream::take_receiver`] when a capture stream reads frames itself.
+    rx: Option<Receiver<StreamEvent>>,
     index: u64,
     wrong_size: u64,
 }
@@ -44,7 +45,13 @@ impl<'d> RawDepthStream<'d> {
         stream: BulkStream,
         rx: Receiver<StreamEvent>,
     ) -> Self {
-        Self { dev, mode, blob, stream: Some(stream), rx, index: 0, wrong_size: 0 }
+        Self { dev, mode, blob, stream: Some(stream), rx: Some(rx), index: 0, wrong_size: 0 }
+    }
+
+    /// Hand the transfer channel to a capture stream, which checks sizes and
+    /// numbers frames itself; [`next`](Self::next) then reports the stream as ended.
+    pub(crate) fn take_receiver(&mut self) -> Option<Receiver<StreamEvent>> {
+        self.rx.take()
     }
 
     pub fn mode(&self) -> DepthMode {
@@ -69,9 +76,10 @@ impl<'d> RawDepthStream<'d> {
     pub fn next(&mut self, timeout: Duration) -> Result<Option<RawDepthFrame>> {
         let deadline = Instant::now() + timeout;
         let want = self.mode.sensor_mode().raw_size();
+        let rx = self.rx.as_ref().ok_or_else(|| Error::StreamEnded("depth frames are read elsewhere".into()))?;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match recv(&self.rx, left)? {
+            match recv(rx, left)? {
                 None => return Ok(None),
                 Some(StreamEvent::Error(e)) => log::warn!("depth stream transfer error: {e}"),
                 Some(StreamEvent::Data { bytes, host_time }) => {
@@ -193,28 +201,33 @@ impl<'d> DepthStream<'d> {
 
     /// Decode a raw frame from this stream (also usable on frames kept from [`RawDepthStream`]).
     pub fn decode(&mut self, f: &RawDepthFrame) -> Result<DepthCapture> {
-        let info = *self.engine.mode_info();
-        let n = self.engine.pixel_count();
-        let tof = info.calibration_mode.is_some();
-        let mut depth = tof.then(|| vec![0u16; n]);
-        let mut ir = vec![0u16; n];
-        let footer = self.engine.process(&f.data, depth.as_deref_mut(), Some(&mut ir))?;
-        Ok(DepthCapture {
-            mode: f.mode,
-            width: info.width,
-            height: info.height,
-            depth_mm: depth,
-            ir,
-            device_timestamp_usec: crate::proto::ticks_to_usec(footer.center_of_exposure_ticks),
-            host_time: f.host_time,
-            sensor_temp_c: footer.sensor_temp_c,
-            index: f.index,
-        })
+        decode(&mut self.engine, f)
     }
 
     pub fn stop(self) -> Result<()> {
         self.raw.stop()
     }
+}
+
+/// Run the depth engine on one raw frame.
+pub(crate) fn decode(engine: &mut crate::depth::DepthEngine, f: &RawDepthFrame) -> Result<DepthCapture> {
+    let info = *engine.mode_info();
+    let n = engine.pixel_count();
+    let tof = info.calibration_mode.is_some();
+    let mut depth = tof.then(|| vec![0u16; n]);
+    let mut ir = vec![0u16; n];
+    let footer = engine.process(&f.data, depth.as_deref_mut(), Some(&mut ir))?;
+    Ok(DepthCapture {
+        mode: f.mode,
+        width: info.width,
+        height: info.height,
+        depth_mm: depth,
+        ir,
+        device_timestamp_usec: crate::proto::ticks_to_usec(footer.center_of_exposure_ticks),
+        host_time: f.host_time,
+        sensor_temp_c: footer.sensor_temp_c,
+        index: f.index,
+    })
 }
 
 impl DepthStream<'_> {

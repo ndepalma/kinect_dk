@@ -5,13 +5,15 @@
 //!
 //! Depth is coloured over the mode's operating range (near = red, far = blue,
 //! black = no reading); IR is next to it, then the color camera (macOS for now).
+//! Depth and color arrive as synchronized captures, so each color image is
+//! shown with the depth exposed at the same moment.
 //! Hover over the depth or IR image to read the depth in metres at that pixel in
 //! the title bar. Press F for the depth fade: the color image stays bright up
 //! close and fades to black with distance (`[` / `]` move where it reaches
 //! black). Esc or closing the window quits.
 
 use k4a::transform::Transformation;
-use k4a::{ColorConfig, ColorFrame, ColorResolution, ColorStream, DepthCapture, DepthConfig, DepthMode, Device, Fps};
+use k4a::{Capture, CaptureConfig, ColorFrame, ColorResolution, DepthCapture, DepthMode, Device, Error, Fps};
 use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};
 use std::time::{Duration, Instant};
 
@@ -250,7 +252,6 @@ impl Renderer {
         }
         if let (true, Some(t), Some(depth)) = (self.fade.on, &self.fade.transformation, &cap.depth_mm) {
             self.fade.depth_in_color = t.depth_image_to_color_camera(depth).ok();
-            self.redraw_color();
         }
 
         // IR: scale so the 99th percentile is white, with a square-root curve so
@@ -278,8 +279,14 @@ impl Renderer {
         });
     }
 
-    fn draw_color(&mut self, frame: ColorFrame) {
-        self.last_color = Some(frame);
+    /// Draw a capture: its color image (if any) with its own depth for the fade.
+    fn draw(&mut self, cap: &mut Capture) {
+        if let Some(c) = cap.color.take() {
+            self.last_color = Some(c);
+        }
+        if let Some(d) = &cap.depth {
+            self.draw_depth(d);
+        }
         self.redraw_color();
     }
 
@@ -379,20 +386,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let (mode, fps) = (args.mode, args.fps);
     let dev = Device::open(0)?;
-    // Color first, then depth, as in Microsoft's SDK.
-    let mut color: Option<ColorStream> = match args.color {
-        Some(res) => match dev.start_color(ColorConfig::new(res, fps.min(res.max_fps()))) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("k4a-viewer: color unavailable ({e}); showing depth and IR only");
-                None
-            }
-        },
-        None => None,
+    // Both cameras run at one frame rate; 3072p color is limited to 15 fps.
+    let config = CaptureConfig::new(Some(mode), args.color, args.color.map_or(fps, |r| fps.min(r.max_fps())));
+    let mut stream = match dev.start(config) {
+        Ok(s) => s,
+        Err(Error::Color(e)) => {
+            eprintln!("k4a-viewer: color unavailable ({e}); showing depth and IR only");
+            dev.start(CaptureConfig::new(Some(mode), None, fps))?
+        }
+        Err(e) => return Err(e.into()),
     };
-    let mut depth = dev.start_depth(DepthConfig::new(mode, fps))?;
-
-    let color_res = color.as_ref().map(|c| c.config().resolution);
+    let fps = stream.config().fps;
+    let color_res = stream.config().color_resolution;
     let layout = Layout::new(mode, color_res);
     let (w, h) = (layout.width, layout.height);
     let transformation = match (color_res, mode.range_mm()) {
@@ -413,44 +418,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "k4a-viewer: {} at {} fps{}, serial {}. Hover for {hover},{keys} Esc quits.",
         mode_label(mode),
         fps_value(fps),
-        color.as_ref().map_or(String::new(), |c| format!(", color {:?}", c.config().resolution)),
+        color_res.map_or(String::new(), |r| format!(", color {r:?}")),
         dev.serial_number()
     );
 
     let mut last: Option<DepthCapture> = None;
     let (mut depth_rate, mut color_rate) = (RateMeter::new(), RateMeter::new());
-    let (mut decode_time, mut decode_ms) = (Duration::ZERO, 0.0);
+    let (mut latency, mut latency_ms) = (Duration::ZERO, 0.0);
     let mut last_title = Instant::now() - Duration::from_secs(1);
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
-        // Wait briefly for depth, then skip to the newest frame so the picture
-        // never lags behind when decoding is slower than the camera.
-        let mut newest = depth.raw_next(Duration::from_millis(15))?;
+        // Wait briefly for a capture, then skip to the newest so the picture
+        // never lags behind when drawing is slower than the camera.
+        let mut newest = stream.next(Duration::from_millis(15))?;
         if newest.is_some() {
-            while let Some(f) = depth.raw_next(Duration::ZERO)? {
-                newest = Some(f);
+            while let Some(c) = stream.next(Duration::ZERO)? {
+                newest = Some(c);
             }
         }
         let mut changed = r.handle_keys(&window);
-        if let Some(raw) = newest {
-            let t = Instant::now();
-            let cap = depth.decode(&raw)?;
-            decode_time += t.elapsed();
-            depth_rate.tick();
-            r.draw_depth(&cap);
-            last = Some(cap);
-            changed = true;
-        }
-        if let Some(stream) = color.as_mut() {
-            let mut newest = None;
-            while let Some(f) = stream.next(Duration::ZERO)? {
-                newest = Some(f);
-            }
-            if let Some(f) = newest {
+        if let Some(mut cap) = newest {
+            if cap.color.is_some() {
                 color_rate.tick();
-                r.draw_color(f);
-                changed = true;
             }
+            r.draw(&mut cap);
+            if let Some(d) = cap.depth {
+                // From the depth frame's USB arrival to the screen, including
+                // the wait for its color partner and decoding.
+                latency += d.host_time.elapsed();
+                depth_rate.tick();
+                last = Some(d);
+            }
+            changed = true;
         }
         if changed {
             window.update_with_buffer(&r.buf, w, h)?;
@@ -460,22 +459,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let frames = depth_rate.count.max(1);
         if depth_rate.update() {
-            decode_ms = decode_time.as_secs_f64() * 1e3 / frames as f64;
-            decode_time = Duration::ZERO;
+            latency_ms = latency.as_secs_f64() * 1e3 / frames as f64;
+            latency = Duration::ZERO;
         }
         color_rate.update();
         if last_title.elapsed() >= Duration::from_millis(250)
             && let Some(cap) = &last
         {
             last_title = Instant::now();
-            let color_fps = color.as_ref().map(|_| color_rate.rate);
-            window.set_title(&title(mode, cap, &r, &window, depth_rate.rate, decode_ms, color_fps));
+            let color_fps = color_res.map(|_| color_rate.rate);
+            window.set_title(&title(mode, cap, &r, &window, depth_rate.rate, latency_ms, color_fps));
         }
     }
-    depth.stop()?;
-    if let Some(c) = color {
-        c.stop()?;
-    }
+    stream.stop()?;
     Ok(())
 }
 
@@ -485,7 +481,7 @@ fn title(
     r: &Renderer,
     window: &Window,
     fps: f64,
-    decode_ms: f64,
+    latency_ms: f64,
     color_fps: Option<f64>,
 ) -> String {
     let layout = &r.layout;
@@ -521,7 +517,7 @@ fn title(
         .map(|(n, f)| format!(" | depth scale {:.2}–{:.2} m", n as f64 / 1000.0, f as f64 / 1000.0))
         .unwrap_or_default();
     format!(
-        "k4a-viewer | {} | depth {fps:.1} fps, decode {decode_ms:.0} ms{color} | {reading} | {:.1} °C{range}",
+        "k4a-viewer | {} | depth {fps:.1} fps, latency {latency_ms:.0} ms{color} | {reading} | {:.1} °C{range}",
         mode_label(mode),
         cap.sensor_temp_c
     )

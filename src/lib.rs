@@ -34,13 +34,15 @@
 //! * `usb`: USB transport over `nusb` (feature `usb`, on by default).
 //! * [`depth`]: the depth engine: raw ToF captures to depth + IR.
 //! * [`transform`]: mode-specific intrinsics, project/unproject, point clouds.
+//! * [`sync`]: how `Device::start` pairs depth and color frames by exposure time.
 //!
 //! # Features
 //!
 //! * `usb` (default): device access. Disable it with `default-features = false`
 //!   to use only the depth engine, calibration and transforms, e.g. to decode
 //!   frames recorded elsewhere, without pulling in a USB stack.
-//! * `color` (off): color camera capture via `Device::start_color` (macOS for now).
+//! * `color` (off): color camera capture via `Device::start_color`, and color
+//!   in the synchronized `Device::start` (macOS for now).
 //! * `viewer` (off): builds the `k4a-viewer` binary.
 
 // `unsafe` is denied everywhere except the macOS color backend (`color::macos`),
@@ -52,11 +54,14 @@ pub mod calib;
 pub mod color;
 pub mod depth;
 pub mod proto;
+pub mod sync;
 pub mod transform;
 #[cfg(feature = "usb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "usb")))]
 pub mod usb;
 
+#[cfg(feature = "usb")]
+mod capture;
 #[cfg(feature = "usb")]
 mod device;
 mod error;
@@ -65,6 +70,8 @@ mod streams;
 
 pub use error::{Error, Result};
 
+#[cfg(feature = "usb")]
+pub use capture::{Capture, CaptureConfig, CaptureStream};
 #[cfg(feature = "usb")]
 pub use device::{DepthConfig, Device};
 #[cfg(feature = "usb")]
@@ -80,4 +87,5 @@ pub use depth::{DepthEngine, DepthOptions};
 pub use proto::color::{JackState, SyncConfig, WiredSyncMode};
 pub use proto::depth::SensorMode;
 pub use proto::{DepthMode, FirmwareVersions, Fps, ImuSample};
+pub use sync::SyncStats;
 pub use transform::{TransformError, XyTable, depth_mode_calibration};

@@ -205,7 +205,8 @@ fn find_format(device: &AVCaptureDevice, config: ColorConfig) -> Result<(Retaine
 pub(super) struct Capture {
     session: Retained<AVCaptureSession>,
     output: Retained<AVCaptureVideoDataOutput>,
-    rx: Receiver<ColorFrame>,
+    /// Taken by [`Capture::take_receiver`] when a capture stream forwards frames itself.
+    rx: Option<Receiver<ColorFrame>>,
     dropped: Arc<AtomicU64>,
     running: bool,
     // Kept alive for the session's lifetime.
@@ -264,16 +265,21 @@ impl Capture {
             session.startRunning();
             device.unlockForConfiguration();
 
-            Ok(Self { session, output, rx, dropped, running: true, _delegate: delegate, _queue: queue })
+            Ok(Self { session, output, rx: Some(rx), dropped, running: true, _delegate: delegate, _queue: queue })
         }
     }
 
     pub(super) fn recv(&self, timeout: Duration) -> Result<Option<ColorFrame>> {
-        match self.rx.recv_timeout(timeout) {
+        let rx = self.rx.as_ref().ok_or_else(|| Error::StreamEnded("color frames are read elsewhere".into()))?;
+        match rx.recv_timeout(timeout) {
             Ok(f) => Ok(Some(f)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(Error::StreamEnded("color capture stopped".into())),
         }
+    }
+
+    pub(super) fn take_receiver(&mut self) -> Option<Receiver<ColorFrame>> {
+        self.rx.take()
     }
 
     pub(super) fn dropped(&self) -> u64 {
